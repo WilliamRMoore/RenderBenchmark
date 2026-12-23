@@ -1,0 +1,17 @@
+{
+  "name": "rb-worker-ecmascript",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RenderBenchmark TypeScript/Node.js (V8) software 3D renderer worker",
+  "main": "dist/main.js",
+  "scripts": {
+    "build:native": "gcc -shared -fPIC -O2 -Wall -Wextra -Wpedantic -I/usr/include/node native/rb_shm.c -o native/rb_shm.node -lrt",
+    "build:ts": "tsc",
+    "build": "npm run build:native && npm run build:ts",
+    "start": "node dist/main.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

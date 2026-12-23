@@ -1,0 +1,9 @@
+[package]
+name = "rb-shared"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Minimal OS FFI bindings for POSIX shm_open, fstat, mmap, munmap, close, getpid, read, write.
+# Keeps all unsafe OS calls isolated inside shm_client.rs so rb-worker-rs-safe can #![forbid(unsafe_code)].
+libc = "0.2"

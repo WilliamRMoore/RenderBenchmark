@@ -1,0 +1,26 @@
+# Build outputs
+host/build/
+workers/cpp/build/
+workers/rust/target/
+workers/c#/**/bin/
+workers/c#/**/obj/
+workers/csharp/bin/
+workers/csharp/obj/
+workers/EcmaScript/node_modules/
+workers/EcmaScript/dist/
+workers/EcmaScript/native/*.node
+workers/js/node_modules/
+workers/js/build/
+workers/java/build/
+workers/luajit/native/*.so
+workers/go/rb_worker_go_bin
+workers/go/rb_worker_go_scalar_bin
+
+# Generated binary scenes & local frame dumps
+assets/*.rbscene
+*.png
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store

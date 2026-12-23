@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export LUA_PATH="$SCRIPT_DIR/lua/?.lua;${LUA_PATH:-;}"
+export LUA_CPATH="$SCRIPT_DIR/native/?.so;${LUA_CPATH:-;}"
+export RB_LUAJIT_WORKER_SCRIPT="$SCRIPT_DIR/lua/worker_entry.lua"
+exec luajit "$SCRIPT_DIR/lua/main.lua" "$@"

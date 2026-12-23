@@ -1,0 +1,5 @@
+-I/usr/include/node
+-DNAPI_VERSION=8
+-Wall
+-Wextra
+-Wpedantic

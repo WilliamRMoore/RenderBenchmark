@@ -1,0 +1,10 @@
+[package]
+name = "rb-worker-rs-safe"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rb-shared = { path = "../shared" }
+# Safe portable SIMD (f32x4 / f32x8 / i32x4) — compiles to native SSE/AVX2/FMA
+# with zero `unsafe` in rb-worker-rs-safe.
+wide = "0.7"
