@@ -170,66 +170,9 @@ func (r *Renderer) rasterizeTriImpl(
 
 	vZero := archsimd.BroadcastFloat32x4(0.0)
 	vOne := archsimd.BroadcastFloat32x4(1.0)
-	vHalf := archsimd.BroadcastFloat32x4(0.5)
-	vEpsW := archsimd.BroadcastFloat32x4(1e-8)
-	vEpsN := archsimd.BroadcastFloat32x4(1e-12)
-	vSpecS := archsimd.BroadcastFloat32x4(0.22)
-	vD2Off := archsimd.BroadcastFloat32x4(0.25)
-
 	vSZ0 := archsimd.BroadcastFloat32x4(tri.SZ[0])
 	vSZ1 := archsimd.BroadcastFloat32x4(tri.SZ[1])
 	vSZ2 := archsimd.BroadcastFloat32x4(tri.SZ[2])
-	vIW0 := archsimd.BroadcastFloat32x4(tri.InvW[0])
-	vIW1 := archsimd.BroadcastFloat32x4(tri.InvW[1])
-	vIW2 := archsimd.BroadcastFloat32x4(tri.InvW[2])
-	vU0 := archsimd.BroadcastFloat32x4(tri.Uow[0])
-	vU1 := archsimd.BroadcastFloat32x4(tri.Uow[1])
-	vU2 := archsimd.BroadcastFloat32x4(tri.Uow[2])
-	vV0 := archsimd.BroadcastFloat32x4(tri.Vow[0])
-	vV1 := archsimd.BroadcastFloat32x4(tri.Vow[1])
-	vV2 := archsimd.BroadcastFloat32x4(tri.Vow[2])
-
-	vWX0 := archsimd.BroadcastFloat32x4(tri.WXow[0])
-	vWX1 := archsimd.BroadcastFloat32x4(tri.WXow[1])
-	vWX2 := archsimd.BroadcastFloat32x4(tri.WXow[2])
-	vWY0 := archsimd.BroadcastFloat32x4(tri.WYow[0])
-	vWY1 := archsimd.BroadcastFloat32x4(tri.WYow[1])
-	vWY2 := archsimd.BroadcastFloat32x4(tri.WYow[2])
-	vWZ0 := archsimd.BroadcastFloat32x4(tri.WZow[0])
-	vWZ1 := archsimd.BroadcastFloat32x4(tri.WZow[1])
-	vWZ2 := archsimd.BroadcastFloat32x4(tri.WZow[2])
-
-	vNX0 := archsimd.BroadcastFloat32x4(tri.NXow[0])
-	vNX1 := archsimd.BroadcastFloat32x4(tri.NXow[1])
-	vNX2 := archsimd.BroadcastFloat32x4(tri.NXow[2])
-	vNY0 := archsimd.BroadcastFloat32x4(tri.NYow[0])
-	vNY1 := archsimd.BroadcastFloat32x4(tri.NYow[1])
-	vNY2 := archsimd.BroadcastFloat32x4(tri.NYow[2])
-	vNZ0 := archsimd.BroadcastFloat32x4(tri.NZow[0])
-	vNZ1 := archsimd.BroadcastFloat32x4(tri.NZow[1])
-	vNZ2 := archsimd.BroadcastFloat32x4(tri.NZow[2])
-
-	vTX0 := archsimd.BroadcastFloat32x4(tri.TXow[0])
-	vTX1 := archsimd.BroadcastFloat32x4(tri.TXow[1])
-	vTX2 := archsimd.BroadcastFloat32x4(tri.TXow[2])
-	vTY0 := archsimd.BroadcastFloat32x4(tri.TYow[0])
-	vTY1 := archsimd.BroadcastFloat32x4(tri.TYow[1])
-	vTY2 := archsimd.BroadcastFloat32x4(tri.TYow[2])
-	vTZ0 := archsimd.BroadcastFloat32x4(tri.TZow[0])
-	vTZ1 := archsimd.BroadcastFloat32x4(tri.TZow[1])
-	vTZ2 := archsimd.BroadcastFloat32x4(tri.TZow[2])
-	vTanW := archsimd.BroadcastFloat32x4(tri.TanW)
-
-	vCamX := archsimd.BroadcastFloat32x4(r.curCamPos.X)
-	vCamY := archsimd.BroadcastFloat32x4(r.curCamPos.Y)
-	vCamZ := archsimd.BroadcastFloat32x4(r.curCamPos.Z)
-
-	vAmbR0 := archsimd.BroadcastFloat32x4(0.14)
-	vAmbR1 := archsimd.BroadcastFloat32x4(0.10)
-	vAmbG0 := archsimd.BroadcastFloat32x4(0.15)
-	vAmbG1 := archsimd.BroadcastFloat32x4(0.11)
-	vAmbB0 := archsimd.BroadcastFloat32x4(0.16)
-	vAmbB1 := archsimd.BroadcastFloat32x4(0.14)
 
 	baseR, baseG, baseB, baseA := mat.BaseColor[0], mat.BaseColor[1], mat.BaseColor[2], mat.BaseColor[3]
 	lights := r.Lights[:r.LightCount]
@@ -305,14 +248,22 @@ func (r *Renderer) rasterizeTriImpl(
 				}
 
 				if mask != 0 {
-					viw := vb0.MulAdd(vIW0, vb1.MulAdd(vIW1, vb2.Mul(vIW2)))
+					vEpsW := archsimd.BroadcastFloat32x4(1e-8)
+					vEpsN := archsimd.BroadcastFloat32x4(1e-12)
+					viw := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.InvW[0]),
+						vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.InvW[1]),
+							vb2.Mul(archsimd.BroadcastFloat32x4(tri.InvW[2]))))
 					vValidW := viw.Greater(vEpsW)
 					vw := vOne.Div(viw.Max(vEpsW)).IfElse(vValidW, vZero)
 
 					var ap AnisoParams
 					if hasAlbedo || hasNormal || hasEmiss {
-						vu := vb0.MulAdd(vU0, vb1.MulAdd(vU1, vb2.Mul(vU2))).Mul(vw)
-						vv := vb0.MulAdd(vV0, vb1.MulAdd(vV1, vb2.Mul(vV2))).Mul(vw)
+						vu := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.Uow[0]),
+							vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.Uow[1]),
+								vb2.Mul(archsimd.BroadcastFloat32x4(tri.Uow[2])))).Mul(vw)
+						vv := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.Vow[0]),
+							vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.Vow[1]),
+								vb2.Mul(archsimd.BroadcastFloat32x4(tri.Vow[2])))).Mul(vw)
 						vu.StoreArray(&quArr)
 						vv.StoreArray(&qvArr)
 
@@ -355,14 +306,26 @@ func (r *Renderer) rasterizeTriImpl(
 					vLB := archsimd.LoadFloat32x4Array(&abArr)
 					vLB = vLB.Mul(vLB)
 
-					// 4-wide world pos & normal
-					vWPX := vb0.MulAdd(vWX0, vb1.MulAdd(vWX1, vb2.Mul(vWX2))).Mul(vw)
-					vWPY := vb0.MulAdd(vWY0, vb1.MulAdd(vWY1, vb2.Mul(vWY2))).Mul(vw)
-					vWPZ := vb0.MulAdd(vWZ0, vb1.MulAdd(vWZ1, vb2.Mul(vWZ2))).Mul(vw)
+					// 4-wide world pos & normal (broadcast straight from L1d-hot tri)
+					vWPX := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.WXow[0]),
+						vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.WXow[1]),
+							vb2.Mul(archsimd.BroadcastFloat32x4(tri.WXow[2])))).Mul(vw)
+					vWPY := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.WYow[0]),
+						vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.WYow[1]),
+							vb2.Mul(archsimd.BroadcastFloat32x4(tri.WYow[2])))).Mul(vw)
+					vWPZ := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.WZow[0]),
+						vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.WZow[1]),
+							vb2.Mul(archsimd.BroadcastFloat32x4(tri.WZow[2])))).Mul(vw)
 
-					vNX := vb0.MulAdd(vNX0, vb1.MulAdd(vNX1, vb2.Mul(vNX2))).Mul(vw)
-					vNY := vb0.MulAdd(vNY0, vb1.MulAdd(vNY1, vb2.Mul(vNY2))).Mul(vw)
-					vNZ := vb0.MulAdd(vNZ0, vb1.MulAdd(vNZ1, vb2.Mul(vNZ2))).Mul(vw)
+					vNX := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.NXow[0]),
+						vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.NXow[1]),
+							vb2.Mul(archsimd.BroadcastFloat32x4(tri.NXow[2])))).Mul(vw)
+					vNY := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.NYow[0]),
+						vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.NYow[1]),
+							vb2.Mul(archsimd.BroadcastFloat32x4(tri.NYow[2])))).Mul(vw)
+					vNZ := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.NZow[0]),
+						vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.NZow[1]),
+							vb2.Mul(archsimd.BroadcastFloat32x4(tri.NZow[2])))).Mul(vw)
 					vNX, vNY, vNZ = simd4NormalizeSafe(vNX, vNY, vNZ, vZero, vOne, vEpsN)
 
 					if hasNormal {
@@ -389,15 +352,22 @@ func (r *Renderer) rasterizeTriImpl(
 						vTNY := archsimd.LoadFloat32x4Array(&tnyArr)
 						vTNZ := archsimd.LoadFloat32x4Array(&tnzArr)
 
-						vTX := vb0.MulAdd(vTX0, vb1.MulAdd(vTX1, vb2.Mul(vTX2))).Mul(vw)
-						vTY := vb0.MulAdd(vTY0, vb1.MulAdd(vTY1, vb2.Mul(vTY2))).Mul(vw)
-						vTZ := vb0.MulAdd(vTZ0, vb1.MulAdd(vTZ1, vb2.Mul(vTZ2))).Mul(vw)
+						vTX := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.TXow[0]),
+							vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.TXow[1]),
+								vb2.Mul(archsimd.BroadcastFloat32x4(tri.TXow[2])))).Mul(vw)
+						vTY := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.TYow[0]),
+							vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.TYow[1]),
+								vb2.Mul(archsimd.BroadcastFloat32x4(tri.TYow[2])))).Mul(vw)
+						vTZ := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.TZow[0]),
+							vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.TZow[1]),
+								vb2.Mul(archsimd.BroadcastFloat32x4(tri.TZow[2])))).Mul(vw)
 						vNegNdt := vZero.Sub(simd4Dot3(vNX, vNY, vNZ, vTX, vTY, vTZ))
 						vTX = vNegNdt.MulAdd(vNX, vTX)
 						vTY = vNegNdt.MulAdd(vNY, vTY)
 						vTZ = vNegNdt.MulAdd(vNZ, vTZ)
 						vTX, vTY, vTZ = simd4NormalizeSafe(vTX, vTY, vTZ, vZero, vOne, vEpsN)
 
+						vTanW := archsimd.BroadcastFloat32x4(tri.TanW)
 						vBX := vNY.Mul(vTZ).Sub(vNZ.Mul(vTY)).Mul(vTanW)
 						vBY := vNZ.Mul(vTX).Sub(vNX.Mul(vTZ)).Mul(vTanW)
 						vBZ := vNX.Mul(vTY).Sub(vNY.Mul(vTX)).Mul(vTanW)
@@ -409,15 +379,22 @@ func (r *Renderer) rasterizeTriImpl(
 					}
 
 					// Hemisphere ambient
+					vHalf := archsimd.BroadcastFloat32x4(0.5)
 					vHemi := vNY.MulAdd(vHalf, vHalf)
-					vOutR := vLR.Mul(vAmbR0.MulAdd(vHemi, vAmbR1))
-					vOutG := vLG.Mul(vAmbG0.MulAdd(vHemi, vAmbG1))
-					vOutB := vLB.Mul(vAmbB0.MulAdd(vHemi, vAmbB1))
+					vOutR := vLR.Mul(archsimd.BroadcastFloat32x4(0.14).MulAdd(vHemi, archsimd.BroadcastFloat32x4(0.10)))
+					vOutG := vLG.Mul(archsimd.BroadcastFloat32x4(0.15).MulAdd(vHemi, archsimd.BroadcastFloat32x4(0.11)))
+					vOutB := vLB.Mul(archsimd.BroadcastFloat32x4(0.16).MulAdd(vHemi, archsimd.BroadcastFloat32x4(0.14)))
 
 					// View vector
-					vVX, vVY, vVZ := simd4NormalizeSafe(vCamX.Sub(vWPX), vCamY.Sub(vWPY), vCamZ.Sub(vWPZ), vZero, vOne, vEpsN)
+					vVX, vVY, vVZ := simd4NormalizeSafe(
+						archsimd.BroadcastFloat32x4(r.curCamPos.X).Sub(vWPX),
+						archsimd.BroadcastFloat32x4(r.curCamPos.Y).Sub(vWPY),
+						archsimd.BroadcastFloat32x4(r.curCamPos.Z).Sub(vWPZ),
+						vZero, vOne, vEpsN)
 
 					// 4-wide Blinn-Phong lighting loop
+					vD2Off := archsimd.BroadcastFloat32x4(0.25)
+					vSpecS := archsimd.BroadcastFloat32x4(0.22)
 					for li := 0; li < lightCount; li++ {
 						lgt := lights[li]
 						var vLX, vLY, vLZ, vAtten archsimd.Float32x4
@@ -435,7 +412,7 @@ func (r *Renderer) rasterizeTriImpl(
 							vLX = tlx.Mul(inv)
 							vLY = tly.Mul(inv)
 							vLZ = tlz.Mul(inv)
-							vAtten = archsimd.BroadcastFloat32x4(lgt.Intensity).Div(d2)
+							vAtten = archsimd.BroadcastFloat32x4(lgt.Intensity).Mul(inv.Mul(inv))
 						}
 
 						vNdl := simd4Dot3(vNX, vNY, vNZ, vLX, vLY, vLZ).Max(vZero)
