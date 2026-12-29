@@ -144,6 +144,7 @@ function M.new(scene, width, height, stride_px, is_mt, num_threads)
 
     -- L1d-resident 32x32 tile-local buffers (1024 entries each)
     tile_d = new_array(TILE_SIZE * TILE_SIZE, 1.0),
+    tile_vis = new_array(TILE_SIZE * TILE_SIZE, 0),
     tile_r = new_array(TILE_SIZE * TILE_SIZE, 0.0),
     tile_g = new_array(TILE_SIZE * TILE_SIZE, 0.0),
     tile_b = new_array(TILE_SIZE * TILE_SIZE, 0.0),
@@ -1010,6 +1011,98 @@ local function shade_pixel(
   tile_b[pidx] = out_b
 end
 
+local function vis_write_quad(
+  r, ti, tile_x0, tw, qx, ly0,
+  b00, b10, b20, b01, b11, b21, b02, b12, b22, b03, b13, b23,
+  sz0, sz1, sz2, iw0, iw1, iw2, u0, u1, u2, v0, v1, v2,
+  alpha_cut, a_tex, base_a, use_aniso,
+  tile_d, tile_vis, mask, unfilled
+)
+  local lx0 = qx - tile_x0
+  local idx0 = ly0 * tw + lx0 + 1
+  local idx1, idx2, idx3 = idx0 + 1, idx0 + tw, idx0 + tw + 1
+  local qz0, qz1, qz2, qz3 = 0.0, 0.0, 0.0, 0.0
+  if band(mask, 1) ~= 0 then qz0 = b00*sz0 + b10*sz1 + b20*sz2; if qz0 >= tile_d[idx0] or qz0 < 0.0 or qz0 > 1.0 then mask = mask - 1 end end
+  if band(mask, 2) ~= 0 then qz1 = b01*sz0 + b11*sz1 + b21*sz2; if qz1 >= tile_d[idx1] or qz1 < 0.0 or qz1 > 1.0 then mask = mask - 2 end end
+  if band(mask, 4) ~= 0 then qz2 = b02*sz0 + b12*sz1 + b22*sz2; if qz2 >= tile_d[idx2] or qz2 < 0.0 or qz2 > 1.0 then mask = mask - 4 end end
+  if band(mask, 8) ~= 0 then qz3 = b03*sz0 + b13*sz1 + b23*sz2; if qz3 >= tile_d[idx3] or qz3 < 0.0 or qz3 > 1.0 then mask = mask - 8 end end
+  if mask == 0 then return unfilled end
+  if alpha_cut and a_tex then
+    local wp0 = 1.0 / (b00*iw0 + b10*iw1 + b20*iw2)
+    local wp1 = 1.0 / (b01*iw0 + b11*iw1 + b21*iw2)
+    local wp2 = 1.0 / (b02*iw0 + b12*iw1 + b22*iw2)
+    local wp3 = 1.0 / (b03*iw0 + b13*iw1 + b23*iw2)
+    local qu0, qv0 = (b00*u0 + b10*u1 + b20*u2)*wp0, (b00*v0 + b10*v1 + b20*v2)*wp0
+    local qu1, qv1 = (b01*u0 + b11*u1 + b21*u2)*wp1, (b01*v0 + b11*v1 + b21*v2)*wp1
+    local qu2, qv2 = (b02*u0 + b12*u1 + b22*u2)*wp2, (b02*v0 + b12*v1 + b22*v2)*wp2
+    local qu3, qv3 = (b03*u0 + b13*u1 + b23*u2)*wp3, (b03*v0 + b13*v1 + b23*v2)*wp3
+    local ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v = 1, 1, 1.0, 0.0, 0.0, 0.0, 0.0
+    if use_aniso and a_tex.mip_count > 1 then
+      ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v = compute_aniso_params(a_tex, qu0, qv0, qu1, qv1, qu2, qv2)
+    end
+    if band(mask, 1) ~= 0 then local _, _, _, sa = sample_aniso(a_tex, qu0, qv0, ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v); if base_a*sa < 0.5 then mask = mask - 1 end end
+    if band(mask, 2) ~= 0 then local _, _, _, sa = sample_aniso(a_tex, qu1, qv1, ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v); if base_a*sa < 0.5 then mask = mask - 2 end end
+    if band(mask, 4) ~= 0 then local _, _, _, sa = sample_aniso(a_tex, qu2, qv2, ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v); if base_a*sa < 0.5 then mask = mask - 4 end end
+    if band(mask, 8) ~= 0 then local _, _, _, sa = sample_aniso(a_tex, qu3, qv3, ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v); if base_a*sa < 0.5 then mask = mask - 8 end end
+  end
+  if band(mask, 1) ~= 0 then if unfilled > 0 and tile_d[idx0] == 1.0 then unfilled = unfilled - 1 end; tile_d[idx0] = qz0; tile_vis[idx0] = ti end
+  if band(mask, 2) ~= 0 then if unfilled > 0 and tile_d[idx1] == 1.0 then unfilled = unfilled - 1 end; tile_d[idx1] = qz1; tile_vis[idx1] = ti end
+  if band(mask, 4) ~= 0 then if unfilled > 0 and tile_d[idx2] == 1.0 then unfilled = unfilled - 1 end; tile_d[idx2] = qz2; tile_vis[idx2] = ti end
+  if band(mask, 8) ~= 0 then if unfilled > 0 and tile_d[idx3] == 1.0 then unfilled = unfilled - 1 end; tile_d[idx3] = qz3; tile_vis[idx3] = ti end
+  return unfilled
+end
+
+local function shade_vis_subset(
+  r, ti, qx, qy, idx0, idx1, idx2, idx3, mask,
+  mats, textures, tex_count, use_aniso, use_normal,
+  tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z
+)
+  local mat = mats[r.mat_idx1[ti]]
+  local a_idx, n_idx, e_idx = mat.albedo_idx1, mat.normal_idx1, mat.emissive_idx1
+  local has_albedo = a_idx >= 1 and a_idx <= tex_count
+  local has_normal = use_normal and n_idx >= 1 and n_idx <= tex_count
+  local has_emiss  = e_idx >= 1 and e_idx <= tex_count
+  local a_tex = has_albedo and textures[a_idx] or nil
+  local n_tex = has_normal and textures[n_idx] or nil
+  local e_tex = has_emiss  and textures[e_idx] or nil
+
+  local sx0, sy0 = r.sx0[ti], r.sy0[ti]
+  local sx1, sy1 = r.sx1[ti], r.sy1[ti]
+  local sx2, sy2 = r.sx2[ti], r.sy2[ti]
+  local inv_area = r.inv_area[ti]
+  local step0_x, step0_y = (sy1 - sy2) * inv_area, (sx2 - sx1) * inv_area
+  local step1_x, step1_y = (sy2 - sy0) * inv_area, (sx0 - sx2) * inv_area
+  local px0, py0 = qx + 0.5, qy + 0.5
+  local b00 = ((sx2 - sx1) * (py0 - sy1) - (sy2 - sy1) * (px0 - sx1)) * inv_area
+  local b10 = ((sx0 - sx2) * (py0 - sy2) - (sy0 - sy2) * (px0 - sx2)) * inv_area
+  local b20 = 1.0 - b00 - b10
+  local b01, b11 = b00 + step0_x, b10 + step1_x; local b21 = 1.0 - b01 - b11
+  local b02, b12 = b00 + step0_y, b10 + step1_y; local b22 = 1.0 - b02 - b12
+  local b03, b13 = b01 + step0_y, b11 + step1_y; local b23 = 1.0 - b03 - b13
+
+  local iw0, iw1, iw2 = r.iw0[ti], r.iw1[ti], r.iw2[ti]
+  local u0, u1, u2 = r.u0[ti], r.u1[ti], r.u2[ti]
+  local v0, v1, v2 = r.v0[ti], r.v1[ti], r.v2[ti]
+  local wp0 = 1.0 / (b00*iw0 + b10*iw1 + b20*iw2)
+  local wp1 = 1.0 / (b01*iw0 + b11*iw1 + b21*iw2)
+  local wp2 = 1.0 / (b02*iw0 + b12*iw1 + b22*iw2)
+  local wp3 = 1.0 / (b03*iw0 + b13*iw1 + b23*iw2)
+  local qu0, qv0 = (b00*u0 + b10*u1 + b20*u2)*wp0, (b00*v0 + b10*v1 + b20*v2)*wp0
+  local qu1, qv1 = (b01*u0 + b11*u1 + b21*u2)*wp1, (b01*v0 + b11*v1 + b21*v2)*wp1
+  local qu2, qv2 = (b02*u0 + b12*u1 + b22*u2)*wp2, (b02*v0 + b12*v1 + b22*v2)*wp2
+  local qu3, qv3 = (b03*u0 + b13*u1 + b23*u2)*wp3, (b03*v0 + b13*v1 + b23*v2)*wp3
+
+  local ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v = 1, 1, 1.0, 0.0, 0.0, 0.0, 0.0
+  if use_aniso and a_tex and a_tex.mip_count > 1 then
+    ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v = compute_aniso_params(a_tex, qu0, qv0, qu1, qv1, qu2, qv2)
+  end
+
+  if band(mask, 1) ~= 0 then shade_pixel(r, ti, b00, b10, b20, wp0, qu0, qv0, tile_d[idx0], idx0, mat, has_albedo, has_normal, has_emiss, false, a_tex, n_tex, e_tex, ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v, tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z) end
+  if band(mask, 2) ~= 0 then shade_pixel(r, ti, b01, b11, b21, wp1, qu1, qv1, tile_d[idx1], idx1, mat, has_albedo, has_normal, has_emiss, false, a_tex, n_tex, e_tex, ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v, tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z) end
+  if band(mask, 4) ~= 0 then shade_pixel(r, ti, b02, b12, b22, wp2, qu2, qv2, tile_d[idx2], idx2, mat, has_albedo, has_normal, has_emiss, false, a_tex, n_tex, e_tex, ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v, tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z) end
+  if band(mask, 8) ~= 0 then shade_pixel(r, ti, b03, b13, b23, wp3, qu3, qv3, tile_d[idx3], idx3, mat, has_albedo, has_normal, has_emiss, false, a_tex, n_tex, e_tex, ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v, tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z) end
+end
+
 function M.rasterize_tile(r, scene, tile_idx0, pass_flags)
   local tiles_x = r.tiles_x
   local ty = floor(tile_idx0 / tiles_x)
@@ -1024,6 +1117,7 @@ function M.rasterize_tile(r, scene, tile_idx0, pass_flags)
   local th = tile_y1 - tile_y0 + 1
 
   local tile_d = r.tile_d
+  local tile_vis = r.tile_vis
   local tile_r = r.tile_r
   local tile_g = r.tile_g
   local tile_b = r.tile_b
@@ -1031,7 +1125,7 @@ function M.rasterize_tile(r, scene, tile_idx0, pass_flags)
   local sky_g = r.sky_g
   local sky_b = r.sky_b
 
-  -- Clear L1d-resident tile buffer with sky gradient & depth = 1.0
+  -- Clear L1d-resident tile buffer with sky gradient, depth = 1.0, vis = 0
   for ly = 0, th - 1 do
     local row = ly * tw
     local sr = sky_r[tile_y0 + ly + 1]
@@ -1040,6 +1134,7 @@ function M.rasterize_tile(r, scene, tile_idx0, pass_flags)
     for lx = 1, tw do
       local idx = row + lx
       tile_d[idx] = 1.0
+      tile_vis[idx] = 0
       tile_r[idx] = sr
       tile_g[idx] = sg
       tile_b[idx] = sb
@@ -1058,145 +1153,194 @@ function M.rasterize_tile(r, scene, tile_idx0, pass_flags)
     local bin_tri  = r.bin_tri
     local bin_next = r.bin_next
 
+    local unfilled = tw * th
+    local tile_max_z = 1.0
+    local tris_since_hiz = 0
+
+    -- Phase A: Depth + Visibility Write (with 8x8 block accept/reject & per-tile max_z Hi-Z)
     while node ~= 0 do
       local ti = bin_tri[node]
       node = bin_next[node]
 
-      local mat = mats[r.mat_idx1[ti]]
-      local alpha_cut = use_alpha and band(mat.flags, MAT_ALPHA_CUTOUT) ~= 0
-      local a_idx = mat.albedo_idx1
-      local n_idx = mat.normal_idx1
-      local e_idx = mat.emissive_idx1
-      local has_albedo = a_idx >= 1 and a_idx <= tex_count
-      local has_normal = use_normal and n_idx >= 1 and n_idx <= tex_count
-      local has_emiss  = e_idx >= 1 and e_idx <= tex_count
+      local sz0, sz1, sz2 = r.sz0[ti], r.sz1[ti], r.sz2[ti]
+      local skip_hiz = false
+      if tile_max_z < 1.0 then
+        local mz = sz0; if sz1 < mz then mz = sz1 end; if sz2 < mz then mz = sz2 end
+        if mz >= tile_max_z then skip_hiz = true end
+      end
 
-      if not (alpha_cut and not has_albedo and mat.base_a < 0.5) then
-        local x0 = tile_x0; if r.min_x[ti] > x0 then x0 = r.min_x[ti] end; x0 = x0 - (x0 % 2)
-        local y0 = tile_y0; if r.min_y[ti] > y0 then y0 = r.min_y[ti] end; y0 = y0 - (y0 % 2)
-        local x1 = tile_x1; if r.max_x[ti] < x1 then x1 = r.max_x[ti] end
-        local y1 = tile_y1; if r.max_y[ti] < y1 then y1 = r.max_y[ti] end
+      if not skip_hiz then
+        local mat = mats[r.mat_idx1[ti]]
+        local alpha_cut = use_alpha and band(mat.flags, MAT_ALPHA_CUTOUT) ~= 0
+        local a_idx = mat.albedo_idx1
+        local has_albedo = a_idx >= 1 and a_idx <= tex_count
 
-        if x0 <= x1 and y0 <= y1 then
-          local sx0, sy0 = r.sx0[ti], r.sy0[ti]
-          local sx1, sy1 = r.sx1[ti], r.sy1[ti]
-          local sx2, sy2 = r.sx2[ti], r.sy2[ti]
-          local inv_area = r.inv_area[ti]
-          local step0_x = (sy1 - sy2) * inv_area
-          local step0_y = (sx2 - sx1) * inv_area
-          local step1_x = (sy2 - sy0) * inv_area
-          local step1_y = (sx0 - sx2) * inv_area
+        if not (alpha_cut and not has_albedo and mat.base_a < 0.5) then
+          local x0 = tile_x0; if r.min_x[ti] > x0 then x0 = r.min_x[ti] end; x0 = x0 - (x0 % 2)
+          local y0 = tile_y0; if r.min_y[ti] > y0 then y0 = r.min_y[ti] end; y0 = y0 - (y0 % 2)
+          local x1 = tile_x1; if r.max_x[ti] < x1 then x1 = r.max_x[ti] end
+          local y1 = tile_y1; if r.max_y[ti] < y1 then y1 = r.max_y[ti] end
 
-          local start_px = x0 + 0.5
-          local start_py = y0 + 0.5
-          local row_b0 = ((sx2 - sx1) * (start_py - sy1) - (sy2 - sy1) * (start_px - sx1)) * inv_area
-          local row_b1 = ((sx0 - sx2) * (start_py - sy2) - (sy0 - sy2) * (start_px - sx2)) * inv_area
+          if x0 <= x1 and y0 <= y1 then
+            local sx0, sy0 = r.sx0[ti], r.sy0[ti]
+            local sx1, sy1 = r.sx1[ti], r.sy1[ti]
+            local sx2, sy2 = r.sx2[ti], r.sy2[ti]
+            local inv_area = r.inv_area[ti]
+            local step0_x = (sy1 - sy2) * inv_area
+            local step0_y = (sx2 - sx1) * inv_area
+            local step1_x = (sy2 - sy0) * inv_area
+            local step1_y = (sx0 - sx2) * inv_area
+            local start_px = x0 + 0.5
+            local start_py = y0 + 0.5
+            local row_b0 = ((sx2 - sx1) * (start_py - sy1) - (sy2 - sy1) * (start_px - sx1)) * inv_area
+            local row_b1 = ((sx0 - sx2) * (start_py - sy2) - (sy0 - sy2) * (start_px - sx2)) * inv_area
+            local iw0, iw1, iw2 = r.iw0[ti], r.iw1[ti], r.iw2[ti]
+            local u0, u1, u2 = r.u0[ti], r.u1[ti], r.u2[ti]
+            local v0, v1, v2 = r.v0[ti], r.v1[ti], r.v2[ti]
+            local a_tex = has_albedo and textures[a_idx] or nil
+            local base_a = mat.base_a
 
-          local sz0, sz1, sz2 = r.sz0[ti], r.sz1[ti], r.sz2[ti]
-          local iw0, iw1, iw2 = r.iw0[ti], r.iw1[ti], r.iw2[ti]
-          local u0, u1, u2 = r.u0[ti], r.u1[ti], r.u2[ti]
-          local v0, v1, v2 = r.v0[ti], r.v1[ti], r.v2[ti]
-          local a_tex = has_albedo and textures[a_idx] or nil
-          local n_tex = has_normal and textures[n_idx] or nil
-          local e_tex = has_emiss  and textures[e_idx] or nil
-
-          for qy = y0, y1, 2 do
-            local b0_cur = row_b0
-            local b1_cur = row_b1
-            local has_row1 = (qy + 1) <= y1
-            local ly0 = qy - tile_y0
-
-            for qx = x0, x1, 2 do
-              local has_col1 = (qx + 1) <= x1
-              local b00, b10 = b0_cur, b1_cur; local b20 = 1.0 - b00 - b10
-              local b01, b11 = b0_cur + step0_x, b1_cur + step1_x; local b21 = 1.0 - b01 - b11
-              local b02, b12 = b0_cur + step0_y, b1_cur + step1_y; local b22 = 1.0 - b02 - b12
-              local b03, b13 = b01 + step0_y, b11 + step1_y; local b23 = 1.0 - b03 - b13
-
-              local mask = 0
-              if b00 >= 0.0 and b10 >= 0.0 and b20 >= 0.0 then mask = 1 end
-              if has_col1 and b01 >= 0.0 and b11 >= 0.0 and b21 >= 0.0 then mask = mask + 2 end
-              if has_row1 and b02 >= 0.0 and b12 >= 0.0 and b22 >= 0.0 then mask = mask + 4 end
-              if has_col1 and has_row1 and b03 >= 0.0 and b13 >= 0.0 and b23 >= 0.0 then mask = mask + 8 end
-
-              if mask ~= 0 then
-                local lx0 = qx - tile_x0
-                local base_idx = ly0 * tw + lx0 + 1
-                local qz0, qz1, qz2, qz3 = 0.0, 0.0, 0.0, 0.0
-                local idx0, idx1, idx2, idx3 = base_idx, base_idx + 1, base_idx + tw, base_idx + tw + 1
-
-                if band(mask, 1) ~= 0 then
-                  qz0 = b00 * sz0 + b10 * sz1 + b20 * sz2
-                  if qz0 >= tile_d[idx0] or qz0 < 0.0 or qz0 > 1.0 then mask = mask - 1 end
-                end
-                if band(mask, 2) ~= 0 then
-                  qz1 = b01 * sz0 + b11 * sz1 + b21 * sz2
-                  if qz1 >= tile_d[idx1] or qz1 < 0.0 or qz1 > 1.0 then mask = mask - 2 end
-                end
-                if band(mask, 4) ~= 0 then
-                  qz2 = b02 * sz0 + b12 * sz1 + b22 * sz2
-                  if qz2 >= tile_d[idx2] or qz2 < 0.0 or qz2 > 1.0 then mask = mask - 4 end
-                end
-                if band(mask, 8) ~= 0 then
-                  qz3 = b03 * sz0 + b13 * sz1 + b23 * sz2
-                  if qz3 >= tile_d[idx3] or qz3 < 0.0 or qz3 > 1.0 then mask = mask - 8 end
-                end
-
-                if mask ~= 0 then
-                  local wp0 = 1.0 / (b00 * iw0 + b10 * iw1 + b20 * iw2)
-                  local wp1 = 1.0 / (b01 * iw0 + b11 * iw1 + b21 * iw2)
-                  local wp2 = 1.0 / (b02 * iw0 + b12 * iw1 + b22 * iw2)
-                  local wp3 = 1.0 / (b03 * iw0 + b13 * iw1 + b23 * iw2)
-
-                  local qu0 = (b00 * u0 + b10 * u1 + b20 * u2) * wp0
-                  local qv0 = (b00 * v0 + b10 * v1 + b20 * v2) * wp0
-                  local qu1 = (b01 * u0 + b11 * u1 + b21 * u2) * wp1
-                  local qv1 = (b01 * v0 + b11 * v1 + b21 * v2) * wp1
-                  local qu2 = (b02 * u0 + b12 * u1 + b22 * u2) * wp2
-                  local qv2 = (b02 * v0 + b12 * v1 + b22 * v2) * wp2
-                  local qu3 = (b03 * u0 + b13 * u1 + b23 * u2) * wp3
-                  local qv3 = (b03 * v0 + b13 * v1 + b23 * v2) * wp3
-
-                  -- Compute quad anisotropic parameters once per 2x2 quad
-                  local ap_mip, ap_taps, ap_inv_taps = 1, 1, 1.0
-                  local ap_su, ap_sv, ap_step_u, ap_step_v = 0.0, 0.0, 0.0, 0.0
-                  if use_aniso and a_tex and a_tex.mip_count > 1 then
-                    ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v =
-                      compute_aniso_params(a_tex, qu0, qv0, qu1, qv1, qu2, qv2)
-                  end
-
-                  -- Shade active lanes in the 2x2 quad
-                  for lane = 0, 3 do
-                    local bit_m = lshift(1, lane)
-                    if band(mask, bit_m) ~= 0 then
-                      local b0, b1, b2, wp, u, v, qz, pidx
-                      if lane == 0 then
-                        b0, b1, b2, wp, u, v, qz, pidx = b00, b10, b20, wp0, qu0, qv0, qz0, idx0
-                      elseif lane == 1 then
-                        b0, b1, b2, wp, u, v, qz, pidx = b01, b11, b21, wp1, qu1, qv1, qz1, idx1
-                      elseif lane == 2 then
-                        b0, b1, b2, wp, u, v, qz, pidx = b02, b12, b22, wp2, qu2, qv2, qz2, idx2
-                      else
-                        b0, b1, b2, wp, u, v, qz, pidx = b03, b13, b23, wp3, qu3, qv3, qz3, idx3
+            if (x1 - x0) >= 7 and (y1 - y0) >= 7 then
+              local br_b0, br_b1 = row_b0, row_b1
+              for by = y0, y1, 8 do
+                local by_end = by + 7; if by_end > y1 then by_end = y1 end
+                local dy = by_end - by
+                local blk_b0, blk_b1 = br_b0, br_b1
+                for bx = x0, x1, 8 do
+                  local bx_end = bx + 7; if bx_end > x1 then bx_end = x1 end
+                  local dx = bx_end - bx
+                  local c00_0, c00_1 = blk_b0, blk_b1; local c00_2 = 1.0 - c00_0 - c00_1
+                  local c10_0, c10_1 = blk_b0 + step0_x*dx, blk_b1 + step1_x*dx; local c10_2 = 1.0 - c10_0 - c10_1
+                  local c01_0, c01_1 = blk_b0 + step0_y*dy, blk_b1 + step1_y*dy; local c01_2 = 1.0 - c01_0 - c01_1
+                  local c11_0, c11_1 = c10_0 + step0_y*dy, c10_1 + step1_y*dy; local c11_2 = 1.0 - c11_0 - c11_1
+                  if not ((c00_0 < 0 and c10_0 < 0 and c01_0 < 0 and c11_0 < 0) or
+                          (c00_1 < 0 and c10_1 < 0 and c01_1 < 0 and c11_1 < 0) or
+                          (c00_2 < 0 and c10_2 < 0 and c01_2 < 0 and c11_2 < 0)) then
+                    local trivial_in = (c00_0 >= 0 and c10_0 >= 0 and c01_0 >= 0 and c11_0 >= 0) and
+                                       (c00_1 >= 0 and c10_1 >= 0 and c01_1 >= 0 and c11_1 >= 0) and
+                                       (c00_2 >= 0 and c10_2 >= 0 and c01_2 >= 0 and c11_2 >= 0)
+                    local rb0, rb1 = blk_b0, blk_b1
+                    for qy = by, by_end, 2 do
+                      local has_row1 = (qy + 1) <= by_end
+                      local ly0 = qy - tile_y0
+                      local b0_cur, b1_cur = rb0, rb1
+                      for qx = bx, bx_end, 2 do
+                        local has_col1 = (qx + 1) <= bx_end
+                        local b00, b10 = b0_cur, b1_cur; local b20 = 1.0 - b00 - b10
+                        local b01, b11 = b0_cur + step0_x, b1_cur + step1_x; local b21 = 1.0 - b01 - b11
+                        local b02, b12 = b0_cur + step0_y, b1_cur + step1_y; local b22 = 1.0 - b02 - b12
+                        local b03, b13 = b01 + step0_y, b11 + step1_y; local b23 = 1.0 - b03 - b13
+                        local mask = 0
+                        if trivial_in then
+                          mask = 1
+                          if has_col1 then mask = mask + 2 end
+                          if has_row1 then mask = mask + 4 end
+                          if has_col1 and has_row1 then mask = mask + 8 end
+                        else
+                          if b00 >= 0.0 and b10 >= 0.0 and b20 >= 0.0 then mask = 1 end
+                          if has_col1 and b01 >= 0.0 and b11 >= 0.0 and b21 >= 0.0 then mask = mask + 2 end
+                          if has_row1 and b02 >= 0.0 and b12 >= 0.0 and b22 >= 0.0 then mask = mask + 4 end
+                          if has_col1 and has_row1 and b03 >= 0.0 and b13 >= 0.0 and b23 >= 0.0 then mask = mask + 8 end
+                        end
+                        if mask ~= 0 then
+                          unfilled = vis_write_quad(r, ti, tile_x0, tw, qx, ly0, b00, b10, b20, b01, b11, b21, b02, b12, b22, b03, b13, b23, sz0, sz1, sz2, iw0, iw1, iw2, u0, u1, u2, v0, v1, v2, alpha_cut, a_tex, base_a, use_aniso, tile_d, tile_vis, mask, unfilled)
+                        end
+                        b0_cur = b0_cur + step0_x * 2.0; b1_cur = b1_cur + step1_x * 2.0
                       end
-
-                      shade_pixel(
-                        r, ti, b0, b1, b2, wp, u, v, qz, pidx,
-                        mat, has_albedo, has_normal, has_emiss, alpha_cut,
-                        a_tex, n_tex, e_tex,
-                        ap_mip, ap_taps, ap_inv_taps, ap_su, ap_sv, ap_step_u, ap_step_v,
-                        tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z
-                      )
+                      rb0 = rb0 + step0_y * 2.0; rb1 = rb1 + step1_y * 2.0
                     end
                   end
+                  blk_b0 = blk_b0 + step0_x * 8.0; blk_b1 = blk_b1 + step1_x * 8.0
                 end
+                br_b0 = br_b0 + step0_y * 8.0; br_b1 = br_b1 + step1_y * 8.0
               end
-
-              b0_cur = b0_cur + step0_x * 2.0
-              b1_cur = b1_cur + step1_x * 2.0
+            else
+              for qy = y0, y1, 2 do
+                local b0_cur, b1_cur = row_b0, row_b1
+                local has_row1 = (qy + 1) <= y1
+                local ly0 = qy - tile_y0
+                for qx = x0, x1, 2 do
+                  local has_col1 = (qx + 1) <= x1
+                  local b00, b10 = b0_cur, b1_cur; local b20 = 1.0 - b00 - b10
+                  local b01, b11 = b0_cur + step0_x, b1_cur + step1_x; local b21 = 1.0 - b01 - b11
+                  local b02, b12 = b0_cur + step0_y, b1_cur + step1_y; local b22 = 1.0 - b02 - b12
+                  local b03, b13 = b01 + step0_y, b11 + step1_y; local b23 = 1.0 - b03 - b13
+                  local mask = 0
+                  if b00 >= 0.0 and b10 >= 0.0 and b20 >= 0.0 then mask = 1 end
+                  if has_col1 and b01 >= 0.0 and b11 >= 0.0 and b21 >= 0.0 then mask = mask + 2 end
+                  if has_row1 and b02 >= 0.0 and b12 >= 0.0 and b22 >= 0.0 then mask = mask + 4 end
+                  if has_col1 and has_row1 and b03 >= 0.0 and b13 >= 0.0 and b23 >= 0.0 then mask = mask + 8 end
+                  if mask ~= 0 then
+                    unfilled = vis_write_quad(r, ti, tile_x0, tw, qx, ly0, b00, b10, b20, b01, b11, b21, b02, b12, b22, b03, b13, b23, sz0, sz1, sz2, iw0, iw1, iw2, u0, u1, u2, v0, v1, v2, alpha_cut, a_tex, base_a, use_aniso, tile_d, tile_vis, mask, unfilled)
+                  end
+                  b0_cur = b0_cur + step0_x * 2.0; b1_cur = b1_cur + step1_x * 2.0
+                end
+                row_b0 = row_b0 + step0_y * 2.0; row_b1 = row_b1 + step1_y * 2.0
+              end
             end
-            row_b0 = row_b0 + step0_y * 2.0
-            row_b1 = row_b1 + step1_y * 2.0
+
+            if unfilled == 0 then
+              tris_since_hiz = tris_since_hiz + 1
+              if tile_max_z >= 1.0 or tris_since_hiz >= 64 then
+                local mz = 0.0
+                for idx = 1, tw * th do if tile_d[idx] > mz then mz = tile_d[idx] end end
+                tile_max_z = mz
+                tris_since_hiz = 0
+              end
+            end
+          end
+        end
+      end
+    end
+
+    -- Phase B: Exact 1.0x Single Shade Pass (module-level helper avoids per-tile closure alloc)
+    for ly = 0, th - 1, 2 do
+      local has_r1 = (ly + 1) < th
+      local qy = tile_y0 + ly
+      local row0 = ly * tw
+      local row1 = (ly + 1) * tw
+      for lx = 0, tw - 1, 2 do
+        local has_c1 = (lx + 1) < tw
+        local qx = tile_x0 + lx
+        local idx0, idx1, idx2, idx3 = row0 + lx + 1, row0 + lx + 2, row1 + lx + 1, row1 + lx + 2
+        local id0 = tile_vis[idx0]
+        local id1 = has_c1 and tile_vis[idx1] or 0
+        local id2 = has_r1 and tile_vis[idx2] or 0
+        local id3 = (has_c1 and has_r1) and tile_vis[idx3] or 0
+        if id0 ~= 0 or id1 ~= 0 or id2 ~= 0 or id3 ~= 0 then
+          local valid = 1
+          if has_c1 then valid = valid + 2 end
+          if has_r1 then valid = valid + 4 end
+          if has_c1 and has_r1 then valid = valid + 8 end
+          if id0 ~= 0 and (not has_c1 or id1 == id0) and (not has_r1 or id2 == id0) and (not (has_c1 and has_r1) or id3 == id0) then
+            shade_vis_subset(r, id0, qx, qy, idx0, idx1, idx2, idx3, valid, mats, textures, tex_count, use_aniso, use_normal, tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z)
+          else
+            local rem = valid
+            if id0 == 0 then rem = rem - 1 end
+            if has_c1 and id1 == 0 then rem = rem - 2 end
+            if has_r1 and id2 == 0 then rem = rem - 4 end
+            if has_c1 and has_r1 and id3 == 0 then rem = rem - 8 end
+            if band(rem, 1) ~= 0 then
+              local tid, sub = id0, 1; rem = rem - 1
+              if band(rem, 2) ~= 0 and id1 == tid then sub = sub + 2; rem = rem - 2 end
+              if band(rem, 4) ~= 0 and id2 == tid then sub = sub + 4; rem = rem - 4 end
+              if band(rem, 8) ~= 0 and id3 == tid then sub = sub + 8; rem = rem - 8 end
+              shade_vis_subset(r, tid, qx, qy, idx0, idx1, idx2, idx3, sub, mats, textures, tex_count, use_aniso, use_normal, tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z)
+            end
+            if band(rem, 2) ~= 0 then
+              local tid, sub = id1, 2; rem = rem - 2
+              if band(rem, 4) ~= 0 and id2 == tid then sub = sub + 4; rem = rem - 4 end
+              if band(rem, 8) ~= 0 and id3 == tid then sub = sub + 8; rem = rem - 8 end
+              shade_vis_subset(r, tid, qx, qy, idx0, idx1, idx2, idx3, sub, mats, textures, tex_count, use_aniso, use_normal, tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z)
+            end
+            if band(rem, 4) ~= 0 then
+              local tid, sub = id2, 4; rem = rem - 4
+              if band(rem, 8) ~= 0 and id3 == tid then sub = sub + 8; rem = rem - 8 end
+              shade_vis_subset(r, tid, qx, qy, idx0, idx1, idx2, idx3, sub, mats, textures, tex_count, use_aniso, use_normal, tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z)
+            end
+            if band(rem, 8) ~= 0 then
+              shade_vis_subset(r, id3, qx, qy, idx0, idx1, idx2, idx3, 8, mats, textures, tex_count, use_aniso, use_normal, tile_d, tile_r, tile_g, tile_b, cam_x, cam_y, cam_z)
+            end
           end
         end
       end

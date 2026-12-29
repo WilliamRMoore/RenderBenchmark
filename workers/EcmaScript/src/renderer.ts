@@ -1174,785 +1174,200 @@ function sampleTextureAniso(tex: Texture): void {
 // Non-shared 16 KB L1d-resident tile buffers (private per worker thread).
 // Eliminates the serial full-framebuffer clear pass and keeps rasterization in L1d.
 const _tileD = new Float32Array(RB_TILE_SIZE * RB_TILE_SIZE);
+const _tileVis = new Int32Array(RB_TILE_SIZE * RB_TILE_SIZE);
 const _tileR = new Float32Array(RB_TILE_SIZE * RB_TILE_SIZE);
 const _tileG = new Float32Array(RB_TILE_SIZE * RB_TILE_SIZE);
 const _tileB = new Float32Array(RB_TILE_SIZE * RB_TILE_SIZE);
-
-function rasterizeTriangle(
-  r: Renderer,
-  scene: Scene,
-  ch: ChunkSoA,
-  triIdx: number,
-  tileX0: number, tileY0: number, tileX1: number, tileY1: number,
-  useAniso: boolean, useNormal: boolean, useAlpha: boolean,
-  lightCount: number,
-): void {
-  const matIdx = ch.matIdx[triIdx] | 0;
-  const mat = scene.materials[matIdx];
-  const alphaCut = useAlpha && (mat.flags & RB_MAT_ALPHA_CUTOUT) !== 0;
-
-  const albedoTexIdx = mat.albedoTex | 0;
-  const normalTexIdx = mat.normalTex | 0;
-  const emissTexIdx = mat.emissiveTex | 0;
-  const texCount = scene.textureCount | 0;
-  const hasAlbedo = albedoTexIdx >= 0 && albedoTexIdx < texCount;
-  const hasNormal = useNormal && normalTexIdx >= 0 && normalTexIdx < texCount;
-  const hasEmiss = emissTexIdx >= 0 && emissTexIdx < texCount;
-  if (alphaCut && !hasAlbedo && mat.baseA < 0.5) return;
-
-  const x0 = (tileX0 > ch.minX[triIdx] ? tileX0 : ch.minX[triIdx]) & ~1;
-  const y0 = (tileY0 > ch.minY[triIdx] ? tileY0 : ch.minY[triIdx]) & ~1;
-  const x1 = (tileX1 < ch.maxX[triIdx] ? tileX1 : ch.maxX[triIdx]) | 0;
-  const y1 = (tileY1 < ch.maxY[triIdx] ? tileY1 : ch.maxY[triIdx]) | 0;
-  if (x0 > x1 || y0 > y1) return;
-
-  const sx0 = ch.sx0[triIdx], sy0 = ch.sy0[triIdx];
-  const sx1 = ch.sx1[triIdx], sy1 = ch.sy1[triIdx];
-  const sx2 = ch.sx2[triIdx], sy2 = ch.sy2[triIdx];
-  const invArea = ch.invArea[triIdx];
-
-  const step0X = (sy1 - sy2) * invArea;
-  const step0Y = (sx2 - sx1) * invArea;
-  const step1X = (sy2 - sy0) * invArea;
-  const step1Y = (sx0 - sx2) * invArea;
-
-  const startPx = x0 + 0.5;
-  const startPy = y0 + 0.5;
-  let rowB0 = ((sx2 - sx1) * (startPy - sy1) - (sy2 - sy1) * (startPx - sx1)) * invArea;
-  let rowB1 = ((sx0 - sx2) * (startPy - sy2) - (sy0 - sy2) * (startPx - sx2)) * invArea;
-
-  // Hoist all per-triangle vertex attributes & material properties once.
+function visWriteQuadJS(
+  scene: Scene, ch: ChunkSoA, triIdx: number, visId: number, alphaCut: boolean,
+  tileX0: number, tileY0: number, qx: number, qy: number,
+  b00: number, b10: number, b20: number,
+  b01: number, b11: number, b21: number,
+  b02: number, b12: number, b22: number,
+  b03: number, b13: number, b23: number,
+  mask: number, useAniso: boolean,
+): number {
   const sz0 = ch.sz0[triIdx], sz1 = ch.sz1[triIdx], sz2 = ch.sz2[triIdx];
-  const iw0 = ch.iw0[triIdx], iw1 = ch.iw1[triIdx], iw2 = ch.iw2[triIdx];
-  const u0 = ch.u0[triIdx], u1 = ch.u1[triIdx], u2 = ch.u2[triIdx];
-  const v0 = ch.v0[triIdx], v1 = ch.v1[triIdx], v2 = ch.v2[triIdx];
+  const basePidx = (((qy - tileY0) << 5) | (qx - tileX0)) | 0;
+  const p0 = basePidx, p1 = (basePidx + 1) | 0, p2 = (basePidx + 32) | 0, p3 = (basePidx + 33) | 0;
+  let z0 = 0.0, z1 = 0.0, z2 = 0.0, z3 = 0.0;
+  if ((mask & 1) !== 0) { z0 = b00 * sz0 + b10 * sz1 + b20 * sz2; if (z0 >= _tileD[p0] || z0 < 0.0 || z0 > 1.0) mask &= ~1; }
+  if ((mask & 2) !== 0) { z1 = b01 * sz0 + b11 * sz1 + b21 * sz2; if (z1 >= _tileD[p1] || z1 < 0.0 || z1 > 1.0) mask &= ~2; }
+  if ((mask & 4) !== 0) { z2 = b02 * sz0 + b12 * sz1 + b22 * sz2; if (z2 >= _tileD[p2] || z2 < 0.0 || z2 > 1.0) mask &= ~4; }
+  if ((mask & 8) !== 0) { z3 = b03 * sz0 + b13 * sz1 + b23 * sz2; if (z3 >= _tileD[p3] || z3 < 0.0 || z3 > 1.0) mask &= ~8; }
+  if (mask === 0) return 0;
 
-  const wx0 = ch.wx0[triIdx], wx1 = ch.wx1[triIdx], wx2 = ch.wx2[triIdx];
-  const wy0 = ch.wy0[triIdx], wy1 = ch.wy1[triIdx], wy2 = ch.wy2[triIdx];
-  const wz0 = ch.wz0[triIdx], wz1 = ch.wz1[triIdx], wz2 = ch.wz2[triIdx];
-
-  const nx0 = ch.nx0[triIdx], nx1 = ch.nx1[triIdx], nx2 = ch.nx2[triIdx];
-  const ny0 = ch.ny0[triIdx], ny1 = ch.ny1[triIdx], ny2 = ch.ny2[triIdx];
-  const nz0 = ch.nz0[triIdx], nz1 = ch.nz1[triIdx], nz2 = ch.nz2[triIdx];
-
-  const tx0 = ch.tx0[triIdx], tx1 = ch.tx1[triIdx], tx2 = ch.tx2[triIdx];
-  const ty0 = ch.ty0[triIdx], ty1 = ch.ty1[triIdx], ty2 = ch.ty2[triIdx];
-  const tz0 = ch.tz0[triIdx], tz1 = ch.tz1[triIdx], tz2 = ch.tz2[triIdx];
-  const tanW = ch.tanW[triIdx];
-
-  const baseR = mat.baseR, baseG = mat.baseG, baseB = mat.baseB, baseA = mat.baseA;
-  const textures = scene.textures;
-  const aTex = hasAlbedo ? textures[albedoTexIdx] : textures[0];
-  const nTex = hasNormal ? textures[normalTexIdx] : textures[0];
-  const eTex = hasEmiss ? textures[emissTexIdx] : textures[0];
-  const camX = r.camData[0], camY = r.camData[1], camZ = r.camData[2];
-  const ld = r.lightData;
-  const lt = r.lightType;
-
-  // Hoist up to 4 lights out of SharedArrayBuffer into plain register locals
-  // (V8 cannot CSE/hoist SharedArrayBuffer loads across writes inside the pixel loop).
-  const hasL0 = lightCount > 0;
-  const l0Dir = hasL0 && (lt[0] | 0) === RB_LIGHT_DIRECTIONAL;
-  const l0Px = hasL0 ? ld[0] : 0.0, l0Py = hasL0 ? ld[1] : 0.0, l0Pz = hasL0 ? ld[2] : 0.0;
-  const l0Cr = hasL0 ? ld[3] : 0.0, l0Cg = hasL0 ? ld[4] : 0.0, l0Cb = hasL0 ? ld[5] : 0.0;
-  const l0Int = hasL0 ? ld[6] : 0.0;
-
-  const hasL1 = lightCount > 1;
-  const l1Dir = hasL1 && (lt[1] | 0) === RB_LIGHT_DIRECTIONAL;
-  const l1Px = hasL1 ? ld[7] : 0.0, l1Py = hasL1 ? ld[8] : 0.0, l1Pz = hasL1 ? ld[9] : 0.0;
-  const l1Cr = hasL1 ? ld[10] : 0.0, l1Cg = hasL1 ? ld[11] : 0.0, l1Cb = hasL1 ? ld[12] : 0.0;
-  const l1Int = hasL1 ? ld[13] : 0.0;
-
-  const hasL2 = lightCount > 2;
-  const l2Dir = hasL2 && (lt[2] | 0) === RB_LIGHT_DIRECTIONAL;
-  const l2Px = hasL2 ? ld[14] : 0.0, l2Py = hasL2 ? ld[15] : 0.0, l2Pz = hasL2 ? ld[16] : 0.0;
-  const l2Cr = hasL2 ? ld[17] : 0.0, l2Cg = hasL2 ? ld[18] : 0.0, l2Cb = hasL2 ? ld[19] : 0.0;
-  const l2Int = hasL2 ? ld[20] : 0.0;
-
-  const hasL3 = lightCount > 3;
-  const l3Dir = hasL3 && (lt[3] | 0) === RB_LIGHT_DIRECTIONAL;
-  const l3Px = hasL3 ? ld[21] : 0.0, l3Py = hasL3 ? ld[22] : 0.0, l3Pz = hasL3 ? ld[23] : 0.0;
-  const l3Cr = hasL3 ? ld[24] : 0.0, l3Cg = hasL3 ? ld[25] : 0.0, l3Cb = hasL3 ? ld[26] : 0.0;
-  const l3Int = hasL3 ? ld[27] : 0.0;
-
-  const depth = _tileD;
-  const colR = _tileR;
-  const colG = _tileG;
-  const colB = _tileB;
-
-  for (let qy = y0; qy <= y1; qy = (qy + 2) | 0) {
-    let b0Cur = rowB0;
-    let b1Cur = rowB1;
-    const hasRow1 = qy + 1 <= y1;
-
-    for (let qx = x0; qx <= x1; qx = (qx + 2) | 0) {
-      const hasCol1 = qx + 1 <= x1;
-
-      const b00 = b0Cur, b10 = b1Cur, b20 = 1.0 - b00 - b10;
-      const b01 = b0Cur + step0X, b11 = b1Cur + step1X, b21 = 1.0 - b01 - b11;
-      const b02 = b0Cur + step0Y, b12 = b1Cur + step1Y, b22 = 1.0 - b02 - b12;
-      const b03 = b01 + step0Y, b13 = b11 + step1Y, b23 = 1.0 - b03 - b13;
-
-      let mask = 0;
-      if (b00 >= 0.0 && b10 >= 0.0 && b20 >= 0.0) mask |= 1;
-      if (hasCol1 && b01 >= 0.0 && b11 >= 0.0 && b21 >= 0.0) mask |= 2;
-      if (hasRow1 && b02 >= 0.0 && b12 >= 0.0 && b22 >= 0.0) mask |= 4;
-      if (hasCol1 && hasRow1 && b03 >= 0.0 && b13 >= 0.0 && b23 >= 0.0) mask |= 8;
-
-      if (mask !== 0) {
-        // True Early-Z before 1/w divide and anisotropic setup (plain scalar locals)
-        const basePidx = (((qy - tileY0) << 5) | (qx - tileX0)) | 0;
-        let qz0 = 0.0, qz1 = 0.0, qz2 = 0.0, qz3 = 0.0;
-        let pidx0 = 0, pidx1 = 0, pidx2 = 0, pidx3 = 0;
-
-        if ((mask & 1) !== 0) {
-          qz0 = b00 * sz0 + b10 * sz1 + b20 * sz2;
-          pidx0 = basePidx;
-          if (qz0 >= depth[pidx0] || qz0 < 0.0 || qz0 > 1.0) mask &= ~1;
-        }
-        if ((mask & 2) !== 0) {
-          qz1 = b01 * sz0 + b11 * sz1 + b21 * sz2;
-          pidx1 = (basePidx + 1) | 0;
-          if (qz1 >= depth[pidx1] || qz1 < 0.0 || qz1 > 1.0) mask &= ~2;
-        }
-        if ((mask & 4) !== 0) {
-          qz2 = b02 * sz0 + b12 * sz1 + b22 * sz2;
-          pidx2 = (basePidx + 32) | 0;
-          if (qz2 >= depth[pidx2] || qz2 < 0.0 || qz2 > 1.0) mask &= ~4;
-        }
-        if ((mask & 8) !== 0) {
-          qz3 = b03 * sz0 + b13 * sz1 + b23 * sz2;
-          pidx3 = (basePidx + 33) | 0;
-          if (qz3 >= depth[pidx3] || qz3 < 0.0 || qz3 > 1.0) mask &= ~8;
-        }
-
-        if (mask !== 0) {
-          const iwp0 = b00 * iw0 + b10 * iw1 + b20 * iw2;
-          const iwp1 = b01 * iw0 + b11 * iw1 + b21 * iw2;
-          const iwp2 = b02 * iw0 + b12 * iw1 + b22 * iw2;
-          const iwp3 = b03 * iw0 + b13 * iw1 + b23 * iw2;
-
-          const wp0 = iwp0 > 1e-8 ? 1.0 / iwp0 : 0.0;
-          const wp1 = iwp1 > 1e-8 ? 1.0 / iwp1 : 0.0;
-          const wp2 = iwp2 > 1e-8 ? 1.0 / iwp2 : 0.0;
-          const wp3 = iwp3 > 1e-8 ? 1.0 / iwp3 : 0.0;
-
-          const qu0 = (b00 * u0 + b10 * u1 + b20 * u2) * wp0;
-          const qv0 = (b00 * v0 + b10 * v1 + b20 * v2) * wp0;
-          const qu1 = (b01 * u0 + b11 * u1 + b21 * u2) * wp1;
-          const qv1 = (b01 * v0 + b11 * v1 + b21 * v2) * wp1;
-          const qu2 = (b02 * u0 + b12 * u1 + b22 * u2) * wp2;
-          const qv2 = (b02 * v0 + b12 * v1 + b22 * v2) * wp2;
-          const qu3 = (b03 * u0 + b13 * u1 + b23 * u2) * wp3;
-          const qv3 = (b03 * v0 + b13 * v1 + b23 * v2) * wp3;
-
-          if (hasAlbedo || hasNormal) {
-            _fScratch[SF_IN_DU_DX] = qu1 - qu0;
-            _fScratch[SF_IN_DV_DX] = qv1 - qv0;
-            _fScratch[SF_IN_DU_DY] = qu2 - qu0;
-            _fScratch[SF_IN_DV_DY] = qv2 - qv0;
-            if (hasAlbedo) {
-              computeAnisoParams(aTex, useAniso);
-            } else {
-              computeAnisoParams(nTex, useAniso);
-            }
-          }
-
-          for (let p = 0; p < 4; p = (p + 1) | 0) {
-            if ((mask & (1 << p)) === 0) continue;
-
-            let b0 = 0.0, b1 = 0.0, b2 = 0.0, w = 0.0;
-            let u = 0.0, v = 0.0, z = 0.0, pidx = 0;
-            if (p === 0) {
-              b0 = b00; b1 = b10; b2 = b20; w = wp0; u = qu0; v = qv0; z = qz0; pidx = pidx0;
-            } else if (p === 1) {
-              b0 = b01; b1 = b11; b2 = b21; w = wp1; u = qu1; v = qv1; z = qz1; pidx = pidx1;
-            } else if (p === 2) {
-              b0 = b02; b1 = b12; b2 = b22; w = wp2; u = qu2; v = qv2; z = qz2; pidx = pidx2;
-            } else {
-              b0 = b03; b1 = b13; b2 = b23; w = wp3; u = qu3; v = qv3; z = qz3; pidx = pidx3;
-            }
-
-            let ar = baseR, ag = baseG, ab = baseB, aa = baseA;
-            if (hasAlbedo || hasNormal || hasEmiss) {
-              _fScratch[SF_IN_U] = u;
-              _fScratch[SF_IN_V] = v;
-            }
-            if (hasAlbedo) {
-              sampleTextureAniso(aTex);
-              ar *= _fScratch[SF_R];
-              ag *= _fScratch[SF_G];
-              ab *= _fScratch[SF_B];
-              aa *= _fScratch[SF_A];
-            }
-            if (alphaCut && aa < 0.5) continue;
-
-            const lr = ar * ar;
-            const lg = ag * ag;
-            const lb = ab * ab;
-
-            const wpx = (b0 * wx0 + b1 * wx1 + b2 * wx2) * w;
-            const wpy = (b0 * wy0 + b1 * wy1 + b2 * wy2) * w;
-            const wpz = (b0 * wz0 + b1 * wz1 + b2 * wz2) * w;
-
-            let nx = (b0 * nx0 + b1 * nx1 + b2 * nx2) * w;
-            let ny = (b0 * ny0 + b1 * ny1 + b2 * ny2) * w;
-            let nz = (b0 * nz0 + b1 * nz1 + b2 * nz2) * w;
-            let nLen2 = nx * nx + ny * ny + nz * nz;
-            if (nLen2 > 1e-12) {
-              const inv = 1.0 / Math.sqrt(nLen2);
-              nx *= inv; ny *= inv; nz *= inv;
-            } else {
-              nx = 0.0; ny = 1.0; nz = 0.0;
-            }
-
-            if (hasNormal) {
-              const apMip = _iScratch[SI_AP_MIP] | 0;
-              const nmipIdx = apMip < nTex.mipCount ? apMip : (nTex.mipCount - 1) | 0;
-              sampleMipBilinear(nTex.mips[nmipIdx]);
-              const tnx = _fScratch[SF_R] * 2.0 - 1.0;
-              const tny = _fScratch[SF_G] * 2.0 - 1.0;
-              const tnz = _fScratch[SF_B] * 2.0 - 1.0;
-
-              let tx = (b0 * tx0 + b1 * tx1 + b2 * tx2) * w;
-              let ty = (b0 * ty0 + b1 * ty1 + b2 * ty2) * w;
-              let tz = (b0 * tz0 + b1 * tz1 + b2 * tz2) * w;
-
-              const ndt = nx * tx + ny * ty + nz * tz;
-              tx -= ndt * nx;
-              ty -= ndt * ny;
-              tz -= ndt * nz;
-              const tLen2 = tx * tx + ty * ty + tz * tz;
-              if (tLen2 > 1e-12) {
-                const inv = 1.0 / Math.sqrt(tLen2);
-                tx *= inv; ty *= inv; tz *= inv;
-              } else {
-                tx = 0.0; ty = 1.0; tz = 0.0;
-              }
-
-              const bx = (ny * tz - nz * ty) * tanW;
-              const by = (nz * tx - nx * tz) * tanW;
-              const bz = (nx * ty - ny * tx) * tanW;
-
-              const pnx = tx * tnx + bx * tny + nx * tnz;
-              const pny = ty * tnx + by * tny + ny * tnz;
-              const pnz = tz * tnx + bz * tny + nz * tnz;
-              nLen2 = pnx * pnx + pny * pny + pnz * pnz;
-              if (nLen2 > 1e-12) {
-                const inv = 1.0 / Math.sqrt(nLen2);
-                nx = pnx * inv; ny = pny * inv; nz = pnz * inv;
-              } else {
-                nx = 0.0; ny = 1.0; nz = 0.0;
-              }
-            }
-
-            const hemi = ny * 0.5 + 0.5;
-            let outR = lr * (0.10 + 0.14 * hemi);
-            let outG = lg * (0.11 + 0.15 * hemi);
-            let outB = lb * (0.14 + 0.16 * hemi);
-
-            let vx = camX - wpx;
-            let vy = camY - wpy;
-            let vz = camZ - wpz;
-            const vLen2 = vx * vx + vy * vy + vz * vz;
-            if (vLen2 > 1e-12) {
-              const inv = 1.0 / Math.sqrt(vLen2);
-              vx *= inv; vy *= inv; vz *= inv;
-            } else {
-              vx = 0.0; vy = 1.0; vz = 0.0;
-            }
-
-            // Unrolled 4-light Blinn-Phong from register locals (zero SharedArrayBuffer loads!)
-            if (hasL0) {
-              let lx = l0Px, ly = l0Py, lz = l0Pz, atten = l0Int;
-              if (!l0Dir) {
-                const toLx = l0Px - wpx, toLy = l0Py - wpy, toLz = l0Pz - wpz;
-                const d2 = toLx * toLx + toLy * toLy + toLz * toLz + 0.25;
-                const inv = 1.0 / Math.sqrt(d2);
-                lx = toLx * inv; ly = toLy * inv; lz = toLz * inv;
-                atten /= d2;
-              }
-              const ndl = nx * lx + ny * ly + nz * lz;
-              if (ndl > 0.0) {
-                let hx = lx + vx, hy = ly + vy, hz = lz + vz;
-                const hLen2 = hx * hx + hy * hy + hz * hz;
-                const hInv = hLen2 > 1e-12 ? 1.0 / Math.sqrt(hLen2) : 0.0;
-                const ndhRaw = nx * hx * hInv + ny * hy * hInv + nz * hz * hInv;
-                const ndh = ndhRaw > 0.0 ? ndhRaw : 0.0;
-                let spec = ndh * ndh; spec *= spec; spec *= spec; spec *= spec; spec *= spec; spec *= 0.22;
-                const diff = ndl * atten, sp = spec * atten;
-                outR += (lr * diff + sp) * l0Cr;
-                outG += (lg * diff + sp) * l0Cg;
-                outB += (lb * diff + sp) * l0Cb;
-              }
-            }
-            if (hasL1) {
-              let lx = l1Px, ly = l1Py, lz = l1Pz, atten = l1Int;
-              if (!l1Dir) {
-                const toLx = l1Px - wpx, toLy = l1Py - wpy, toLz = l1Pz - wpz;
-                const d2 = toLx * toLx + toLy * toLy + toLz * toLz + 0.25;
-                const inv = 1.0 / Math.sqrt(d2);
-                lx = toLx * inv; ly = toLy * inv; lz = toLz * inv;
-                atten /= d2;
-              }
-              const ndl = nx * lx + ny * ly + nz * lz;
-              if (ndl > 0.0) {
-                let hx = lx + vx, hy = ly + vy, hz = lz + vz;
-                const hLen2 = hx * hx + hy * hy + hz * hz;
-                const hInv = hLen2 > 1e-12 ? 1.0 / Math.sqrt(hLen2) : 0.0;
-                const ndhRaw = nx * hx * hInv + ny * hy * hInv + nz * hz * hInv;
-                const ndh = ndhRaw > 0.0 ? ndhRaw : 0.0;
-                let spec = ndh * ndh; spec *= spec; spec *= spec; spec *= spec; spec *= spec; spec *= 0.22;
-                const diff = ndl * atten, sp = spec * atten;
-                outR += (lr * diff + sp) * l1Cr;
-                outG += (lg * diff + sp) * l1Cg;
-                outB += (lb * diff + sp) * l1Cb;
-              }
-            }
-            if (hasL2) {
-              let lx = l2Px, ly = l2Py, lz = l2Pz, atten = l2Int;
-              if (!l2Dir) {
-                const toLx = l2Px - wpx, toLy = l2Py - wpy, toLz = l2Pz - wpz;
-                const d2 = toLx * toLx + toLy * toLy + toLz * toLz + 0.25;
-                const inv = 1.0 / Math.sqrt(d2);
-                lx = toLx * inv; ly = toLy * inv; lz = toLz * inv;
-                atten /= d2;
-              }
-              const ndl = nx * lx + ny * ly + nz * lz;
-              if (ndl > 0.0) {
-                let hx = lx + vx, hy = ly + vy, hz = lz + vz;
-                const hLen2 = hx * hx + hy * hy + hz * hz;
-                const hInv = hLen2 > 1e-12 ? 1.0 / Math.sqrt(hLen2) : 0.0;
-                const ndhRaw = nx * hx * hInv + ny * hy * hInv + nz * hz * hInv;
-                const ndh = ndhRaw > 0.0 ? ndhRaw : 0.0;
-                let spec = ndh * ndh; spec *= spec; spec *= spec; spec *= spec; spec *= spec; spec *= 0.22;
-                const diff = ndl * atten, sp = spec * atten;
-                outR += (lr * diff + sp) * l2Cr;
-                outG += (lg * diff + sp) * l2Cg;
-                outB += (lb * diff + sp) * l2Cb;
-              }
-            }
-            if (hasL3) {
-              let lx = l3Px, ly = l3Py, lz = l3Pz, atten = l3Int;
-              if (!l3Dir) {
-                const toLx = l3Px - wpx, toLy = l3Py - wpy, toLz = l3Pz - wpz;
-                const d2 = toLx * toLx + toLy * toLy + toLz * toLz + 0.25;
-                const inv = 1.0 / Math.sqrt(d2);
-                lx = toLx * inv; ly = toLy * inv; lz = toLz * inv;
-                atten /= d2;
-              }
-              const ndl = nx * lx + ny * ly + nz * lz;
-              if (ndl > 0.0) {
-                let hx = lx + vx, hy = ly + vy, hz = lz + vz;
-                const hLen2 = hx * hx + hy * hy + hz * hz;
-                const hInv = hLen2 > 1e-12 ? 1.0 / Math.sqrt(hLen2) : 0.0;
-                const ndhRaw = nx * hx * hInv + ny * hy * hInv + nz * hz * hInv;
-                const ndh = ndhRaw > 0.0 ? ndhRaw : 0.0;
-                let spec = ndh * ndh; spec *= spec; spec *= spec; spec *= spec; spec *= spec; spec *= 0.22;
-                const diff = ndl * atten, sp = spec * atten;
-                outR += (lr * diff + sp) * l3Cr;
-                outG += (lg * diff + sp) * l3Cg;
-                outB += (lb * diff + sp) * l3Cb;
-              }
-            }
-            for (let li = 4; li < lightCount; li = (li + 1) | 0) {
-              const lo = Math.imul(li, LIGHT_FLOAT_STRIDE);
-              let lx: number, ly: number, lz: number, atten = ld[lo + 6];
-              if ((lt[li] | 0) === RB_LIGHT_DIRECTIONAL) {
-                lx = ld[lo + 0]; ly = ld[lo + 1]; lz = ld[lo + 2];
-              } else {
-                const toLx = ld[lo + 0] - wpx, toLy = ld[lo + 1] - wpy, toLz = ld[lo + 2] - wpz;
-                const d2 = toLx * toLx + toLy * toLy + toLz * toLz + 0.25;
-                const inv = 1.0 / Math.sqrt(d2);
-                lx = toLx * inv; ly = toLy * inv; lz = toLz * inv;
-                atten /= d2;
-              }
-              const ndl = nx * lx + ny * ly + nz * lz;
-              if (ndl > 0.0) {
-                let hx = lx + vx, hy = ly + vy, hz = lz + vz;
-                const hLen2 = hx * hx + hy * hy + hz * hz;
-                const hInv = hLen2 > 1e-12 ? 1.0 / Math.sqrt(hLen2) : 0.0;
-                const ndhRaw = nx * hx * hInv + ny * hy * hInv + nz * hz * hInv;
-                const ndh = ndhRaw > 0.0 ? ndhRaw : 0.0;
-                let spec = ndh * ndh; spec *= spec; spec *= spec; spec *= spec; spec *= spec; spec *= 0.22;
-                const diff = ndl * atten, sp = spec * atten;
-                outR += (lr * diff + sp) * ld[lo + 3];
-                outG += (lg * diff + sp) * ld[lo + 4];
-                outB += (lb * diff + sp) * ld[lo + 5];
-              }
-            }
-
-            if (hasEmiss) {
-              sampleMipBilinear(eTex.mips[0]);
-              outR += _fScratch[SF_R] * _fScratch[SF_R];
-              outG += _fScratch[SF_G] * _fScratch[SF_G];
-              outB += _fScratch[SF_B] * _fScratch[SF_B];
-            }
-
-            depth[pidx] = z;
-            colR[pidx] = outR;
-            colG[pidx] = outG;
-            colB[pidx] = outB;
-          }
-        }
-      }
-
-      b0Cur += step0X * 2.0;
-      b1Cur += step1X * 2.0;
+  if (alphaCut) {
+    const mat = scene.materials[ch.matIdx[triIdx] | 0];
+    if (mat.albedoTex < 0) {
+      if (mat.baseA < 0.5) return 0;
+    } else {
+      const iw0 = ch.iw0[triIdx], iw1 = ch.iw1[triIdx], iw2 = ch.iw2[triIdx];
+      const u0 = ch.u0[triIdx], u1 = ch.u1[triIdx], u2 = ch.u2[triIdx];
+      const v0 = ch.v0[triIdx], v1 = ch.v1[triIdx], v2 = ch.v2[triIdx];
+      const wp0 = 1.0 / (b00 * iw0 + b10 * iw1 + b20 * iw2);
+      const wp1 = 1.0 / (b01 * iw0 + b11 * iw1 + b21 * iw2);
+      const wp2 = 1.0 / (b02 * iw0 + b12 * iw1 + b22 * iw2);
+      const wp3 = 1.0 / (b03 * iw0 + b13 * iw1 + b23 * iw2);
+      const qu0 = (b00 * u0 + b10 * u1 + b20 * u2) * wp0, qv0 = (b00 * v0 + b10 * v1 + b20 * v2) * wp0;
+      const qu1 = (b01 * u0 + b11 * u1 + b21 * u2) * wp1, qv1 = (b01 * v0 + b11 * v1 + b21 * v2) * wp1;
+      const qu2 = (b02 * u0 + b12 * u1 + b22 * u2) * wp2, qv2 = (b02 * v0 + b12 * v1 + b22 * v2) * wp2;
+      const qu3 = (b03 * u0 + b13 * u1 + b23 * u2) * wp3, qv3 = (b03 * v0 + b13 * v1 + b23 * v2) * wp3;
+      const aTex = scene.textures[mat.albedoTex | 0];
+      _fScratch[SF_IN_DU_DX] = qu1 - qu0; _fScratch[SF_IN_DV_DX] = qv1 - qv0;
+      _fScratch[SF_IN_DU_DY] = qu2 - qu0; _fScratch[SF_IN_DV_DY] = qv2 - qv0;
+      computeAnisoParams(aTex, useAniso);
+      const baseA = mat.baseA;
+      if ((mask & 1) !== 0) { _fScratch[SF_IN_U] = qu0; _fScratch[SF_IN_V] = qv0; sampleTextureAniso(aTex); if (baseA * _fScratch[SF_A] < 0.5) mask &= ~1; }
+      if ((mask & 2) !== 0) { _fScratch[SF_IN_U] = qu1; _fScratch[SF_IN_V] = qv1; sampleTextureAniso(aTex); if (baseA * _fScratch[SF_A] < 0.5) mask &= ~2; }
+      if ((mask & 4) !== 0) { _fScratch[SF_IN_U] = qu2; _fScratch[SF_IN_V] = qv2; sampleTextureAniso(aTex); if (baseA * _fScratch[SF_A] < 0.5) mask &= ~4; }
+      if ((mask & 8) !== 0) { _fScratch[SF_IN_U] = qu3; _fScratch[SF_IN_V] = qv3; sampleTextureAniso(aTex); if (baseA * _fScratch[SF_A] < 0.5) mask &= ~8; }
+      if (mask === 0) return 0;
     }
-    rowB0 += step0Y * 2.0;
-    rowB1 += step1Y * 2.0;
   }
+
+  let filled = 0;
+  if ((mask & 1) !== 0) { if (_tileD[p0] === 1.0) filled++; _tileD[p0] = z0; _tileVis[p0] = visId; }
+  if ((mask & 2) !== 0) { if (_tileD[p1] === 1.0) filled++; _tileD[p1] = z1; _tileVis[p1] = visId; }
+  if ((mask & 4) !== 0) { if (_tileD[p2] === 1.0) filled++; _tileD[p2] = z2; _tileVis[p2] = visId; }
+  if ((mask & 8) !== 0) { if (_tileD[p3] === 1.0) filled++; _tileD[p3] = z3; _tileVis[p3] = visId; }
+  return filled;
 }
 
-// Monomorphic fast-path specialization for opaque Albedo + NormalMap materials
-// with <= 4 lights (no alpha cutout, no emissive, no dynamic light loop).
-// Handles 100% of test_scene and primary opaque batches in slum_house.
-function rasterizeTriangleAlbedoNormal(
-  r: Renderer,
-  scene: Scene,
-  ch: ChunkSoA,
-  triIdx: number,
-  tileX0: number, tileY0: number, tileX1: number, tileY1: number,
-  useAniso: boolean,
-  lightCount: number,
+function shadeVisQuadJS(
+  r: Renderer, scene: Scene, visId: number,
+  tileX0: number, tileY0: number, qx: number, qy: number,
+  mask: number, useAniso: boolean, useNormal: boolean, lightCount: number,
 ): void {
+  const ci = visId >>> 24;
+  const triIdx = visId & 0x00FFFFFF;
+  const ch = r.chunks[ci];
   const mat = scene.materials[ch.matIdx[triIdx] | 0];
-  const x0 = (tileX0 > ch.minX[triIdx] ? tileX0 : ch.minX[triIdx]) & ~1;
-  const y0 = (tileY0 > ch.minY[triIdx] ? tileY0 : ch.minY[triIdx]) & ~1;
-  const x1 = (tileX1 < ch.maxX[triIdx] ? tileX1 : ch.maxX[triIdx]) | 0;
-  const y1 = (tileY1 < ch.maxY[triIdx] ? tileY1 : ch.maxY[triIdx]) | 0;
-  if (x0 > x1 || y0 > y1) return;
+  const texCount = scene.textureCount | 0;
+  const hasAlbedo = mat.albedoTex >= 0 && mat.albedoTex < texCount;
+  const hasNormal = useNormal && mat.normalTex >= 0 && mat.normalTex < texCount;
+  const hasEmiss = mat.emissiveTex >= 0 && mat.emissiveTex < texCount;
 
   const sx0 = ch.sx0[triIdx], sy0 = ch.sy0[triIdx];
   const sx1 = ch.sx1[triIdx], sy1 = ch.sy1[triIdx];
   const sx2 = ch.sx2[triIdx], sy2 = ch.sy2[triIdx];
   const invArea = ch.invArea[triIdx];
+  const step0X = (sy1 - sy2) * invArea, step0Y = (sx2 - sx1) * invArea;
+  const step1X = (sy2 - sy0) * invArea, step1Y = (sx0 - sx2) * invArea;
+  const px0 = qx + 0.5, py0 = qy + 0.5;
+  const b00 = ((sx2 - sx1) * (py0 - sy1) - (sy2 - sy1) * (px0 - sx1)) * invArea;
+  const b10 = ((sx0 - sx2) * (py0 - sy2) - (sy0 - sy2) * (px0 - sx2)) * invArea;
+  const b20 = 1.0 - b00 - b10;
+  const b01 = b00 + step0X, b11 = b10 + step1X, b21 = 1.0 - b01 - b11;
+  const b02 = b00 + step0Y, b12 = b10 + step1Y, b22 = 1.0 - b02 - b12;
+  const b03 = b01 + step0Y, b13 = b11 + step1Y, b23 = 1.0 - b03 - b13;
 
-  const step0X = (sy1 - sy2) * invArea;
-  const step0Y = (sx2 - sx1) * invArea;
-  const step1X = (sy2 - sy0) * invArea;
-  const step1Y = (sx0 - sx2) * invArea;
-
-  const startPx = x0 + 0.5;
-  const startPy = y0 + 0.5;
-  let rowB0 = ((sx2 - sx1) * (startPy - sy1) - (sy2 - sy1) * (startPx - sx1)) * invArea;
-  let rowB1 = ((sx0 - sx2) * (startPy - sy2) - (sy0 - sy2) * (startPx - sx2)) * invArea;
-
-  const sz0 = ch.sz0[triIdx], sz1 = ch.sz1[triIdx], sz2 = ch.sz2[triIdx];
   const iw0 = ch.iw0[triIdx], iw1 = ch.iw1[triIdx], iw2 = ch.iw2[triIdx];
   const u0 = ch.u0[triIdx], u1 = ch.u1[triIdx], u2 = ch.u2[triIdx];
   const v0 = ch.v0[triIdx], v1 = ch.v1[triIdx], v2 = ch.v2[triIdx];
+  const wp0 = 1.0 / (b00 * iw0 + b10 * iw1 + b20 * iw2);
+  const wp1 = 1.0 / (b01 * iw0 + b11 * iw1 + b21 * iw2);
+  const wp2 = 1.0 / (b02 * iw0 + b12 * iw1 + b22 * iw2);
+  const wp3 = 1.0 / (b03 * iw0 + b13 * iw1 + b23 * iw2);
+  const qu0 = (b00 * u0 + b10 * u1 + b20 * u2) * wp0, qv0 = (b00 * v0 + b10 * v1 + b20 * v2) * wp0;
+  const qu1 = (b01 * u0 + b11 * u1 + b21 * u2) * wp1, qv1 = (b01 * v0 + b11 * v1 + b21 * v2) * wp1;
+  const qu2 = (b02 * u0 + b12 * u1 + b22 * u2) * wp2, qv2 = (b02 * v0 + b12 * v1 + b22 * v2) * wp2;
+  const qu3 = (b03 * u0 + b13 * u1 + b23 * u2) * wp3, qv3 = (b03 * v0 + b13 * v1 + b23 * v2) * wp3;
+
+  const aTex = hasAlbedo ? scene.textures[mat.albedoTex | 0] : scene.textures[0];
+  const nTex = hasNormal ? scene.textures[mat.normalTex | 0] : scene.textures[0];
+  if (hasAlbedo || hasNormal) {
+    _fScratch[SF_IN_DU_DX] = qu1 - qu0; _fScratch[SF_IN_DV_DX] = qv1 - qv0;
+    _fScratch[SF_IN_DU_DY] = qu2 - qu0; _fScratch[SF_IN_DV_DY] = qv2 - qv0;
+    computeAnisoParams(hasAlbedo ? aTex : nTex, useAniso);
+  }
 
   const wx0 = ch.wx0[triIdx], wx1 = ch.wx1[triIdx], wx2 = ch.wx2[triIdx];
   const wy0 = ch.wy0[triIdx], wy1 = ch.wy1[triIdx], wy2 = ch.wy2[triIdx];
   const wz0 = ch.wz0[triIdx], wz1 = ch.wz1[triIdx], wz2 = ch.wz2[triIdx];
-
   const nx0 = ch.nx0[triIdx], nx1 = ch.nx1[triIdx], nx2 = ch.nx2[triIdx];
   const ny0 = ch.ny0[triIdx], ny1 = ch.ny1[triIdx], ny2 = ch.ny2[triIdx];
   const nz0 = ch.nz0[triIdx], nz1 = ch.nz1[triIdx], nz2 = ch.nz2[triIdx];
-
   const tx0 = ch.tx0[triIdx], tx1 = ch.tx1[triIdx], tx2 = ch.tx2[triIdx];
   const ty0 = ch.ty0[triIdx], ty1 = ch.ty1[triIdx], ty2 = ch.ty2[triIdx];
   const tz0 = ch.tz0[triIdx], tz1 = ch.tz1[triIdx], tz2 = ch.tz2[triIdx];
   const tanW = ch.tanW[triIdx];
-
   const baseR = mat.baseR, baseG = mat.baseG, baseB = mat.baseB;
-  const aTex = scene.textures[mat.albedoTex | 0];
-  const nTex = scene.textures[mat.normalTex | 0];
-  const nMaxMip = (nTex.mipCount - 1) | 0;
   const camX = r.camData[0], camY = r.camData[1], camZ = r.camData[2];
-  const ld = r.lightData;
-  const lt = r.lightType;
+  const ld = r.lightData, lt = r.lightType;
+  const basePidx = (((qy - tileY0) << 5) | (qx - tileX0)) | 0;
 
-  const hasL0 = lightCount > 0;
-  const l0Dir = hasL0 && (lt[0] | 0) === RB_LIGHT_DIRECTIONAL;
-  const l0Px = hasL0 ? ld[0] : 0.0, l0Py = hasL0 ? ld[1] : 0.0, l0Pz = hasL0 ? ld[2] : 0.0;
-  const l0Cr = hasL0 ? ld[3] : 0.0, l0Cg = hasL0 ? ld[4] : 0.0, l0Cb = hasL0 ? ld[5] : 0.0;
-  const l0Int = hasL0 ? ld[6] : 0.0;
+  for (let p = 0; p < 4; p = (p + 1) | 0) {
+    if ((mask & (1 << p)) === 0) continue;
+    let b0 = b00, b1 = b10, b2 = b20, w = wp0, u = qu0, v = qv0, pidx = basePidx;
+    if (p === 1) { b0 = b01; b1 = b11; b2 = b21; w = wp1; u = qu1; v = qv1; pidx = (basePidx + 1) | 0; }
+    else if (p === 2) { b0 = b02; b1 = b12; b2 = b22; w = wp2; u = qu2; v = qv2; pidx = (basePidx + 32) | 0; }
+    else if (p === 3) { b0 = b03; b1 = b13; b2 = b23; w = wp3; u = qu3; v = qv3; pidx = (basePidx + 33) | 0; }
 
-  const hasL1 = lightCount > 1;
-  const l1Dir = hasL1 && (lt[1] | 0) === RB_LIGHT_DIRECTIONAL;
-  const l1Px = hasL1 ? ld[7] : 0.0, l1Py = hasL1 ? ld[8] : 0.0, l1Pz = hasL1 ? ld[9] : 0.0;
-  const l1Cr = hasL1 ? ld[10] : 0.0, l1Cg = hasL1 ? ld[11] : 0.0, l1Cb = hasL1 ? ld[12] : 0.0;
-  const l1Int = hasL1 ? ld[13] : 0.0;
-
-  const hasL2 = lightCount > 2;
-  const l2Dir = hasL2 && (lt[2] | 0) === RB_LIGHT_DIRECTIONAL;
-  const l2Px = hasL2 ? ld[14] : 0.0, l2Py = hasL2 ? ld[15] : 0.0, l2Pz = hasL2 ? ld[16] : 0.0;
-  const l2Cr = hasL2 ? ld[17] : 0.0, l2Cg = hasL2 ? ld[18] : 0.0, l2Cb = hasL2 ? ld[19] : 0.0;
-  const l2Int = hasL2 ? ld[20] : 0.0;
-
-  const hasL3 = lightCount > 3;
-  const l3Dir = hasL3 && (lt[3] | 0) === RB_LIGHT_DIRECTIONAL;
-  const l3Px = hasL3 ? ld[21] : 0.0, l3Py = hasL3 ? ld[22] : 0.0, l3Pz = hasL3 ? ld[23] : 0.0;
-  const l3Cr = hasL3 ? ld[24] : 0.0, l3Cg = hasL3 ? ld[25] : 0.0, l3Cb = hasL3 ? ld[26] : 0.0;
-  const l3Int = hasL3 ? ld[27] : 0.0;
-
-  const depth = _tileD;
-  const colR = _tileR;
-  const colG = _tileG;
-  const colB = _tileB;
-
-  for (let qy = y0; qy <= y1; qy = (qy + 2) | 0) {
-    let b0Cur = rowB0;
-    let b1Cur = rowB1;
-    const hasRow1 = qy + 1 <= y1;
-
-    for (let qx = x0; qx <= x1; qx = (qx + 2) | 0) {
-      const hasCol1 = qx + 1 <= x1;
-
-      const b00 = b0Cur, b10 = b1Cur, b20 = 1.0 - b00 - b10;
-      const b01 = b0Cur + step0X, b11 = b1Cur + step1X, b21 = 1.0 - b01 - b11;
-      const b02 = b0Cur + step0Y, b12 = b1Cur + step1Y, b22 = 1.0 - b02 - b12;
-      const b03 = b01 + step0Y, b13 = b11 + step1Y, b23 = 1.0 - b03 - b13;
-
-      let mask = 0;
-      if (b00 >= 0.0 && b10 >= 0.0 && b20 >= 0.0) mask |= 1;
-      if (hasCol1 && b01 >= 0.0 && b11 >= 0.0 && b21 >= 0.0) mask |= 2;
-      if (hasRow1 && b02 >= 0.0 && b12 >= 0.0 && b22 >= 0.0) mask |= 4;
-      if (hasCol1 && hasRow1 && b03 >= 0.0 && b13 >= 0.0 && b23 >= 0.0) mask |= 8;
-
-      if (mask !== 0) {
-        const basePidx = (((qy - tileY0) << 5) | (qx - tileX0)) | 0;
-        let qz0 = 0.0, qz1 = 0.0, qz2 = 0.0, qz3 = 0.0;
-        let pidx0 = 0, pidx1 = 0, pidx2 = 0, pidx3 = 0;
-
-        if ((mask & 1) !== 0) {
-          qz0 = b00 * sz0 + b10 * sz1 + b20 * sz2;
-          pidx0 = basePidx;
-          if (qz0 >= depth[pidx0] || qz0 < 0.0 || qz0 > 1.0) mask &= ~1;
-        }
-        if ((mask & 2) !== 0) {
-          qz1 = b01 * sz0 + b11 * sz1 + b21 * sz2;
-          pidx1 = (basePidx + 1) | 0;
-          if (qz1 >= depth[pidx1] || qz1 < 0.0 || qz1 > 1.0) mask &= ~2;
-        }
-        if ((mask & 4) !== 0) {
-          qz2 = b02 * sz0 + b12 * sz1 + b22 * sz2;
-          pidx2 = (basePidx + 32) | 0;
-          if (qz2 >= depth[pidx2] || qz2 < 0.0 || qz2 > 1.0) mask &= ~4;
-        }
-        if ((mask & 8) !== 0) {
-          qz3 = b03 * sz0 + b13 * sz1 + b23 * sz2;
-          pidx3 = (basePidx + 33) | 0;
-          if (qz3 >= depth[pidx3] || qz3 < 0.0 || qz3 > 1.0) mask &= ~8;
-        }
-
-        if (mask !== 0) {
-          const iwp0 = b00 * iw0 + b10 * iw1 + b20 * iw2;
-          const iwp1 = b01 * iw0 + b11 * iw1 + b21 * iw2;
-          const iwp2 = b02 * iw0 + b12 * iw1 + b22 * iw2;
-          const iwp3 = b03 * iw0 + b13 * iw1 + b23 * iw2;
-
-          const wp0 = iwp0 > 1e-8 ? 1.0 / iwp0 : 0.0;
-          const wp1 = iwp1 > 1e-8 ? 1.0 / iwp1 : 0.0;
-          const wp2 = iwp2 > 1e-8 ? 1.0 / iwp2 : 0.0;
-          const wp3 = iwp3 > 1e-8 ? 1.0 / iwp3 : 0.0;
-
-          const qu0 = (b00 * u0 + b10 * u1 + b20 * u2) * wp0;
-          const qv0 = (b00 * v0 + b10 * v1 + b20 * v2) * wp0;
-          const qu1 = (b01 * u0 + b11 * u1 + b21 * u2) * wp1;
-          const qv1 = (b01 * v0 + b11 * v1 + b21 * v2) * wp1;
-          const qu2 = (b02 * u0 + b12 * u1 + b22 * u2) * wp2;
-          const qv2 = (b02 * v0 + b12 * v1 + b22 * v2) * wp2;
-          const qu3 = (b03 * u0 + b13 * u1 + b23 * u2) * wp3;
-          const qv3 = (b03 * v0 + b13 * v1 + b23 * v2) * wp3;
-
-          _fScratch[SF_IN_DU_DX] = qu1 - qu0;
-          _fScratch[SF_IN_DV_DX] = qv1 - qv0;
-          _fScratch[SF_IN_DU_DY] = qu2 - qu0;
-          _fScratch[SF_IN_DV_DY] = qv2 - qv0;
-          computeAnisoParams(aTex, useAniso);
-          const apMip = _iScratch[SI_AP_MIP] | 0;
-          const nMip = nTex.mips[apMip < nMaxMip ? apMip : nMaxMip];
-
-          for (let p = 0; p < 4; p = (p + 1) | 0) {
-            if ((mask & (1 << p)) === 0) continue;
-
-            let b0 = 0.0, b1 = 0.0, b2 = 0.0, w = 0.0;
-            let u = 0.0, v = 0.0, z = 0.0, pidx = 0;
-            if (p === 0) {
-              b0 = b00; b1 = b10; b2 = b20; w = wp0; u = qu0; v = qv0; z = qz0; pidx = pidx0;
-            } else if (p === 1) {
-              b0 = b01; b1 = b11; b2 = b21; w = wp1; u = qu1; v = qv1; z = qz1; pidx = pidx1;
-            } else if (p === 2) {
-              b0 = b02; b1 = b12; b2 = b22; w = wp2; u = qu2; v = qv2; z = qz2; pidx = pidx2;
-            } else {
-              b0 = b03; b1 = b13; b2 = b23; w = wp3; u = qu3; v = qv3; z = qz3; pidx = pidx3;
-            }
-
-            _fScratch[SF_IN_U] = u;
-            _fScratch[SF_IN_V] = v;
-            sampleTextureAniso(aTex);
-            const ar = baseR * _fScratch[SF_R];
-            const ag = baseG * _fScratch[SF_G];
-            const ab = baseB * _fScratch[SF_B];
-            const lr = ar * ar, lg = ag * ag, lb = ab * ab;
-
-            const wpx = (b0 * wx0 + b1 * wx1 + b2 * wx2) * w;
-            const wpy = (b0 * wy0 + b1 * wy1 + b2 * wy2) * w;
-            const wpz = (b0 * wz0 + b1 * wz1 + b2 * wz2) * w;
-
-            let nx = (b0 * nx0 + b1 * nx1 + b2 * nx2) * w;
-            let ny = (b0 * ny0 + b1 * ny1 + b2 * ny2) * w;
-            let nz = (b0 * nz0 + b1 * nz1 + b2 * nz2) * w;
-            let nLen2 = nx * nx + ny * ny + nz * nz;
-            if (nLen2 > 1e-12) {
-              const inv = 1.0 / Math.sqrt(nLen2);
-              nx *= inv; ny *= inv; nz *= inv;
-            } else {
-              nx = 0.0; ny = 1.0; nz = 0.0;
-            }
-
-            sampleMipBilinear(nMip);
-            const tnx = _fScratch[SF_R] * 2.0 - 1.0;
-            const tny = _fScratch[SF_G] * 2.0 - 1.0;
-            const tnz = _fScratch[SF_B] * 2.0 - 1.0;
-
-            let tx = (b0 * tx0 + b1 * tx1 + b2 * tx2) * w;
-            let ty = (b0 * ty0 + b1 * ty1 + b2 * ty2) * w;
-            let tz = (b0 * tz0 + b1 * tz1 + b2 * tz2) * w;
-            const ndt = nx * tx + ny * ty + nz * tz;
-            tx -= ndt * nx; ty -= ndt * ny; tz -= ndt * nz;
-            const tLen2 = tx * tx + ty * ty + tz * tz;
-            if (tLen2 > 1e-12) {
-              const inv = 1.0 / Math.sqrt(tLen2);
-              tx *= inv; ty *= inv; tz *= inv;
-            } else {
-              tx = 0.0; ty = 1.0; tz = 0.0;
-            }
-
-            const bx = (ny * tz - nz * ty) * tanW;
-            const by = (nz * tx - nx * tz) * tanW;
-            const bz = (nx * ty - ny * tx) * tanW;
-            const pnx = tx * tnx + bx * tny + nx * tnz;
-            const pny = ty * tnx + by * tny + ny * tnz;
-            const pnz = tz * tnx + bz * tny + nz * tnz;
-            nLen2 = pnx * pnx + pny * pny + pnz * pnz;
-            if (nLen2 > 1e-12) {
-              const inv = 1.0 / Math.sqrt(nLen2);
-              nx = pnx * inv; ny = pny * inv; nz = pnz * inv;
-            } else {
-              nx = 0.0; ny = 1.0; nz = 0.0;
-            }
-
-            const hemi = ny * 0.5 + 0.5;
-            let outR = lr * (0.10 + 0.14 * hemi);
-            let outG = lg * (0.11 + 0.15 * hemi);
-            let outB = lb * (0.14 + 0.16 * hemi);
-
-            let vx = camX - wpx, vy = camY - wpy, vz = camZ - wpz;
-            const vLen2 = vx * vx + vy * vy + vz * vz;
-            if (vLen2 > 1e-12) {
-              const inv = 1.0 / Math.sqrt(vLen2);
-              vx *= inv; vy *= inv; vz *= inv;
-            } else {
-              vx = 0.0; vy = 1.0; vz = 0.0;
-            }
-
-            if (hasL0) {
-              let lx = l0Px, ly = l0Py, lz = l0Pz, atten = l0Int;
-              if (!l0Dir) {
-                const toLx = l0Px - wpx, toLy = l0Py - wpy, toLz = l0Pz - wpz;
-                const d2 = toLx * toLx + toLy * toLy + toLz * toLz + 0.25;
-                const inv = 1.0 / Math.sqrt(d2);
-                lx = toLx * inv; ly = toLy * inv; lz = toLz * inv; atten /= d2;
-              }
-              const ndl = nx * lx + ny * ly + nz * lz;
-              if (ndl > 0.0) {
-                const hx = lx + vx, hy = ly + vy, hz = lz + vz;
-                const hLen2 = hx * hx + hy * hy + hz * hz;
-                const hInv = hLen2 > 1e-12 ? 1.0 / Math.sqrt(hLen2) : 0.0;
-                const ndhRaw = (nx * hx + ny * hy + nz * hz) * hInv;
-                const ndh = ndhRaw > 0.0 ? ndhRaw : 0.0;
-                let spec = ndh * ndh; spec *= spec; spec *= spec; spec *= spec; spec *= spec; spec *= 0.22;
-                const diff = ndl * atten, sp = spec * atten;
-                outR += (lr * diff + sp) * l0Cr;
-                outG += (lg * diff + sp) * l0Cg;
-                outB += (lb * diff + sp) * l0Cb;
-              }
-            }
-            if (hasL1) {
-              let lx = l1Px, ly = l1Py, lz = l1Pz, atten = l1Int;
-              if (!l1Dir) {
-                const toLx = l1Px - wpx, toLy = l1Py - wpy, toLz = l1Pz - wpz;
-                const d2 = toLx * toLx + toLy * toLy + toLz * toLz + 0.25;
-                const inv = 1.0 / Math.sqrt(d2);
-                lx = toLx * inv; ly = toLy * inv; lz = toLz * inv; atten /= d2;
-              }
-              const ndl = nx * lx + ny * ly + nz * lz;
-              if (ndl > 0.0) {
-                const hx = lx + vx, hy = ly + vy, hz = lz + vz;
-                const hLen2 = hx * hx + hy * hy + hz * hz;
-                const hInv = hLen2 > 1e-12 ? 1.0 / Math.sqrt(hLen2) : 0.0;
-                const ndhRaw = (nx * hx + ny * hy + nz * hz) * hInv;
-                const ndh = ndhRaw > 0.0 ? ndhRaw : 0.0;
-                let spec = ndh * ndh; spec *= spec; spec *= spec; spec *= spec; spec *= spec; spec *= 0.22;
-                const diff = ndl * atten, sp = spec * atten;
-                outR += (lr * diff + sp) * l1Cr;
-                outG += (lg * diff + sp) * l1Cg;
-                outB += (lb * diff + sp) * l1Cb;
-              }
-            }
-            if (hasL2) {
-              let lx = l2Px, ly = l2Py, lz = l2Pz, atten = l2Int;
-              if (!l2Dir) {
-                const toLx = l2Px - wpx, toLy = l2Py - wpy, toLz = l2Pz - wpz;
-                const d2 = toLx * toLx + toLy * toLy + toLz * toLz + 0.25;
-                const inv = 1.0 / Math.sqrt(d2);
-                lx = toLx * inv; ly = toLy * inv; lz = toLz * inv; atten /= d2;
-              }
-              const ndl = nx * lx + ny * ly + nz * lz;
-              if (ndl > 0.0) {
-                const hx = lx + vx, hy = ly + vy, hz = lz + vz;
-                const hLen2 = hx * hx + hy * hy + hz * hz;
-                const hInv = hLen2 > 1e-12 ? 1.0 / Math.sqrt(hLen2) : 0.0;
-                const ndhRaw = (nx * hx + ny * hy + nz * hz) * hInv;
-                const ndh = ndhRaw > 0.0 ? ndhRaw : 0.0;
-                let spec = ndh * ndh; spec *= spec; spec *= spec; spec *= spec; spec *= spec; spec *= 0.22;
-                const diff = ndl * atten, sp = spec * atten;
-                outR += (lr * diff + sp) * l2Cr;
-                outG += (lg * diff + sp) * l2Cg;
-                outB += (lb * diff + sp) * l2Cb;
-              }
-            }
-            if (hasL3) {
-              let lx = l3Px, ly = l3Py, lz = l3Pz, atten = l3Int;
-              if (!l3Dir) {
-                const toLx = l3Px - wpx, toLy = l3Py - wpy, toLz = l3Pz - wpz;
-                const d2 = toLx * toLx + toLy * toLy + toLz * toLz + 0.25;
-                const inv = 1.0 / Math.sqrt(d2);
-                lx = toLx * inv; ly = toLy * inv; lz = toLz * inv; atten /= d2;
-              }
-              const ndl = nx * lx + ny * ly + nz * lz;
-              if (ndl > 0.0) {
-                const hx = lx + vx, hy = ly + vy, hz = lz + vz;
-                const hLen2 = hx * hx + hy * hy + hz * hz;
-                const hInv = hLen2 > 1e-12 ? 1.0 / Math.sqrt(hLen2) : 0.0;
-                const ndhRaw = (nx * hx + ny * hy + nz * hz) * hInv;
-                const ndh = ndhRaw > 0.0 ? ndhRaw : 0.0;
-                let spec = ndh * ndh; spec *= spec; spec *= spec; spec *= spec; spec *= spec; spec *= 0.22;
-                const diff = ndl * atten, sp = spec * atten;
-                outR += (lr * diff + sp) * l3Cr;
-                outG += (lg * diff + sp) * l3Cg;
-                outB += (lb * diff + sp) * l3Cb;
-              }
-            }
-
-            depth[pidx] = z;
-            colR[pidx] = outR;
-            colG[pidx] = outG;
-            colB[pidx] = outB;
-          }
-        }
-      }
-
-      b0Cur += step0X * 2.0;
-      b1Cur += step1X * 2.0;
+    let ar = baseR, ag = baseG, ab = baseB;
+    if (hasAlbedo || hasNormal || hasEmiss) { _fScratch[SF_IN_U] = u; _fScratch[SF_IN_V] = v; }
+    if (hasAlbedo) { sampleTextureAniso(aTex); ar *= _fScratch[SF_R]; ag *= _fScratch[SF_G]; ab *= _fScratch[SF_B]; }
+    const lr = ar * ar, lg = ag * ag, lb = ab * ab;
+    const wpx = (b0 * wx0 + b1 * wx1 + b2 * wx2) * w;
+    const wpy = (b0 * wy0 + b1 * wy1 + b2 * wy2) * w;
+    const wpz = (b0 * wz0 + b1 * wz1 + b2 * wz2) * w;
+    let nx = (b0 * nx0 + b1 * nx1 + b2 * nx2) * w;
+    let ny = (b0 * ny0 + b1 * ny1 + b2 * ny2) * w;
+    let nz = (b0 * nz0 + b1 * nz1 + b2 * nz2) * w;
+    let nl2 = nx * nx + ny * ny + nz * nz;
+    if (nl2 > 1e-12) { const inv = 1.0 / Math.sqrt(nl2); nx *= inv; ny *= inv; nz *= inv; } else { nx = 0.0; ny = 1.0; nz = 0.0; }
+    if (hasNormal) {
+      const apMip = _iScratch[SI_AP_MIP] | 0;
+      const nmipIdx = apMip < nTex.mipCount ? apMip : (nTex.mipCount - 1) | 0;
+      sampleMipBilinear(nTex.mips[nmipIdx]);
+      const tnx = _fScratch[SF_R] * 2.0 - 1.0, tny = _fScratch[SF_G] * 2.0 - 1.0, tnz = _fScratch[SF_B] * 2.0 - 1.0;
+      let tx = (b0 * tx0 + b1 * tx1 + b2 * tx2) * w;
+      let ty = (b0 * ty0 + b1 * ty1 + b2 * ty2) * w;
+      let tz = (b0 * tz0 + b1 * tz1 + b2 * tz2) * w;
+      const ndt = nx * tx + ny * ty + nz * tz;
+      tx -= ndt * nx; ty -= ndt * ny; tz -= ndt * nz;
+      const tl2 = tx * tx + ty * ty + tz * tz;
+      if (tl2 > 1e-12) { const inv = 1.0 / Math.sqrt(tl2); tx *= inv; ty *= inv; tz *= inv; } else { tx = 0.0; ty = 1.0; tz = 0.0; }
+      const bx = (ny * tz - nz * ty) * tanW, by = (nz * tx - nx * tz) * tanW, bz = (nx * ty - ny * tx) * tanW;
+      const pnx = tx * tnx + bx * tny + nx * tnz, pny = ty * tnx + by * tny + ny * tnz, pnz = tz * tnx + bz * tny + nz * tnz;
+      const pl2 = pnx * pnx + pny * pny + pnz * pnz;
+      if (pl2 > 1e-12) { const inv = 1.0 / Math.sqrt(pl2); nx = pnx * inv; ny = pny * inv; nz = pnz * inv; } else { nx = 0.0; ny = 1.0; nz = 0.0; }
     }
-    rowB0 += step0Y * 2.0;
-    rowB1 += step1Y * 2.0;
+    const hemi = ny * 0.5 + 0.5;
+    let outR = lr * (0.14 * hemi + 0.10), outG = lg * (0.15 * hemi + 0.11), outB = lb * (0.16 * hemi + 0.14);
+    let vx = camX - wpx, vy = camY - wpy, vz = camZ - wpz;
+    const vl2 = vx * vx + vy * vy + vz * vz;
+    if (vl2 > 1e-12) { const inv = 1.0 / Math.sqrt(vl2); vx *= inv; vy *= inv; vz *= inv; } else { vx = 0.0; vy = 1.0; vz = 0.0; }
+    for (let li = 0; li < lightCount; li = (li + 1) | 0) {
+      const lo = Math.imul(li, 7);
+      let lx = 0.0, ly = 0.0, lz = 0.0, atten = ld[lo + 6];
+      if ((lt[li] | 0) === RB_LIGHT_DIRECTIONAL) { lx = ld[lo]; ly = ld[lo + 1]; lz = ld[lo + 2]; }
+      else {
+        const dx = ld[lo] - wpx, dy = ld[lo + 1] - wpy, dz = ld[lo + 2] - wpz;
+        const d2 = dx * dx + dy * dy + dz * dz + 0.25;
+        const inv = 1.0 / Math.sqrt(d2);
+        lx = dx * inv; ly = dy * inv; lz = dz * inv; atten /= d2;
+      }
+      const ndl = nx * lx + ny * ly + nz * lz;
+      if (ndl > 0.0) {
+        let hx = lx + vx, hy = ly + vy, hz = lz + vz;
+        const hl2 = hx * hx + hy * hy + hz * hz;
+        if (hl2 > 1e-12) { const inv = 1.0 / Math.sqrt(hl2); hx *= inv; hy *= inv; hz *= inv; } else { hx = 0.0; hy = 1.0; hz = 0.0; }
+        let ndh = nx * hx + ny * hy + nz * hz;
+        if (ndh < 0.0) ndh = 0.0;
+        let sp = ndh * ndh; sp *= sp; sp *= sp; sp *= sp; sp *= sp; sp *= 0.22 * atten;
+        const diff = ndl * atten;
+        outR += (lr * diff + sp) * ld[lo + 3];
+        outG += (lg * diff + sp) * ld[lo + 4];
+        outB += (lb * diff + sp) * ld[lo + 5];
+      }
+    }
+    if (hasEmiss) {
+      sampleMipBilinear(scene.textures[mat.emissiveTex | 0].mips[0]);
+      const er = _fScratch[SF_R], eg = _fScratch[SF_G], eb = _fScratch[SF_B];
+      outR += er * er; outG += eg * eg; outB += eb * eb;
+    }
+    _tileR[pidx] = outR; _tileG[pidx] = outG; _tileB[pidx] = outB;
   }
 }
 
@@ -1972,21 +1387,17 @@ function rasterizeSingleTile(
   const tileW = (tileX1 - tileX0 + 1) | 0;
   const tileH = (tileY1 - tileY0 + 1) | 0;
 
-  // Fused L1d tile clear (zero full-framebuffer clear pass!)
+  // Fused L1d tile clear (depth = 1.0, vis = -1, sky color)
   const h = r.height | 0;
   const invH = h > 1 ? 1.0 / (h - 1) : 0.0;
   for (let ly = 0; ly < tileH; ly = (ly + 1) | 0) {
     const t = ((tileY0 + ly) | 0) * invH;
-    const sr = 0.06 + 0.16 * t;
-    const sg = 0.09 + 0.17 * t;
-    const sb = 0.16 + 0.18 * t;
+    const sr = 0.06 + 0.16 * t, sg = 0.09 + 0.17 * t, sb = 0.16 + 0.18 * t;
     const off = ly << 5;
     for (let lx = 0; lx < tileW; lx = (lx + 1) | 0) {
       const idx = (off + lx) | 0;
-      _tileD[idx] = 1.0;
-      _tileR[idx] = sr;
-      _tileG[idx] = sg;
-      _tileB[idx] = sb;
+      _tileD[idx] = 1.0; _tileVis[idx] = -1;
+      _tileR[idx] = sr; _tileG[idx] = sg; _tileB[idx] = sb;
     }
   }
 
@@ -1994,8 +1405,11 @@ function rasterizeSingleTile(
   const useNormal = (passFlags & RB_PASS_NORMALMAP) !== 0;
   const useAlpha = (passFlags & RB_PASS_ALPHA) !== 0;
   const lightCount = r.camData[3] | 0;
-  const texCount = scene.textureCount | 0;
+  let unfilled = Math.imul(tileW, tileH);
+  let tileMaxZ = 1.0;
+  let trisSinceHiZ = 0;
 
+  // Phase A: Depth + Visibility Write (with 8x8 block accept/reject & per-tile max_z Hi-Z)
   for (let ci = 0; ci < r.chunkCount; ci = (ci + 1) | 0) {
     const ch = r.chunks[ci];
     let nodeIdx = ch.binHead[tileIdx] | 0;
@@ -2007,26 +1421,162 @@ function rasterizeSingleTile(
       const cnt = nodes[base] | 0;
       for (let bi = 0; bi < cnt; bi = (bi + 1) | 0) {
         const triIdx = nodes[base + 1 + bi] | 0;
+        if (tileMaxZ < 1.0) {
+          const z0 = ch.sz0[triIdx], z1 = ch.sz1[triIdx], z2 = ch.sz2[triIdx];
+          const minZ = z0 < z1 ? (z0 < z2 ? z0 : z2) : (z1 < z2 ? z1 : z2);
+          if (minZ >= tileMaxZ) continue;
+        }
+        const x0 = (tileX0 > ch.minX[triIdx] ? tileX0 : ch.minX[triIdx]) & ~1;
+        const y0 = (tileY0 > ch.minY[triIdx] ? tileY0 : ch.minY[triIdx]) & ~1;
+        const x1 = (tileX1 < ch.maxX[triIdx] ? tileX1 : ch.maxX[triIdx]) | 0;
+        const y1 = (tileY1 < ch.maxY[triIdx] ? tileY1 : ch.maxY[triIdx]) | 0;
+        if (x0 > x1 || y0 > y1) continue;
+
         const mat = scene.materials[ch.matIdx[triIdx] | 0];
-        if (
-          useNormal &&
-          lightCount <= 4 &&
-          mat.albedoTex >= 0 && mat.albedoTex < texCount &&
-          mat.normalTex >= 0 && mat.normalTex < texCount &&
-          mat.emissiveTex < 0 &&
-          (!useAlpha || (mat.flags & RB_MAT_ALPHA_CUTOUT) === 0)
-        ) {
-          rasterizeTriangleAlbedoNormal(
-            r, scene, ch, triIdx, tileX0, tileY0, tileX1, tileY1, useAniso, lightCount,
-          );
+        const alphaCut = useAlpha && (mat.flags & RB_MAT_ALPHA_CUTOUT) !== 0;
+        const visId = (ci << 24) | triIdx;
+        const sx0 = ch.sx0[triIdx], sy0 = ch.sy0[triIdx];
+        const sx1 = ch.sx1[triIdx], sy1 = ch.sy1[triIdx];
+        const sx2 = ch.sx2[triIdx], sy2 = ch.sy2[triIdx];
+        const invArea = ch.invArea[triIdx];
+        const step0X = (sy1 - sy2) * invArea, step0Y = (sx2 - sx1) * invArea;
+        const step1X = (sy2 - sy0) * invArea, step1Y = (sx0 - sx2) * invArea;
+        const startPx = x0 + 0.5, startPy = y0 + 0.5;
+        let rowB0 = ((sx2 - sx1) * (startPy - sy1) - (sy2 - sy1) * (startPx - sx1)) * invArea;
+        let rowB1 = ((sx0 - sx2) * (startPy - sy2) - (sy0 - sy2) * (startPx - sx2)) * invArea;
+
+        if ((x1 - x0) >= 7 && (y1 - y0) >= 7) {
+          let brB0 = rowB0, brB1 = rowB1;
+          for (let by = y0; by <= y1; by = (by + 8) | 0) {
+            const byEnd = by + 7 < y1 ? (by + 7) | 0 : y1;
+            const dy = byEnd - by;
+            let blkB0 = brB0, blkB1 = brB1;
+            for (let bx = x0; bx <= x1; bx = (bx + 8) | 0) {
+              const bxEnd = bx + 7 < x1 ? (bx + 7) | 0 : x1;
+              const dx = bxEnd - bx;
+              const c00_0 = blkB0, c00_1 = blkB1, c00_2 = 1.0 - c00_0 - c00_1;
+              const c10_0 = blkB0 + step0X * dx, c10_1 = blkB1 + step1X * dx, c10_2 = 1.0 - c10_0 - c10_1;
+              const c01_0 = blkB0 + step0Y * dy, c01_1 = blkB1 + step1Y * dy, c01_2 = 1.0 - c01_0 - c01_1;
+              const c11_0 = c10_0 + step0Y * dy, c11_1 = c10_1 + step1Y * dy, c11_2 = 1.0 - c11_0 - c11_1;
+              if (!((c00_0 < 0 && c10_0 < 0 && c01_0 < 0 && c11_0 < 0) ||
+                    (c00_1 < 0 && c10_1 < 0 && c01_1 < 0 && c11_1 < 0) ||
+                    (c00_2 < 0 && c10_2 < 0 && c01_2 < 0 && c11_2 < 0))) {
+                const trivialIn = (c00_0 >= 0 && c10_0 >= 0 && c01_0 >= 0 && c11_0 >= 0) &&
+                                  (c00_1 >= 0 && c10_1 >= 0 && c01_1 >= 0 && c11_1 >= 0) &&
+                                  (c00_2 >= 0 && c10_2 >= 0 && c01_2 >= 0 && c11_2 >= 0);
+                let rb0 = blkB0, rb1 = blkB1;
+                for (let qy = by; qy <= byEnd; qy = (qy + 2) | 0) {
+                  const hasR1 = qy + 1 <= byEnd;
+                  let b0Cur = rb0, b1Cur = rb1;
+                  for (let qx = bx; qx <= bxEnd; qx = (qx + 2) | 0) {
+                    const hasC1 = qx + 1 <= bxEnd;
+                    const b00 = b0Cur, b10 = b1Cur, b20 = 1.0 - b00 - b10;
+                    const b01 = b0Cur + step0X, b11 = b1Cur + step1X, b21 = 1.0 - b01 - b11;
+                    const b02 = b0Cur + step0Y, b12 = b1Cur + step1Y, b22 = 1.0 - b02 - b12;
+                    const b03 = b01 + step0Y, b13 = b11 + step1Y, b23 = 1.0 - b03 - b13;
+                    let mask = 0;
+                    if (trivialIn) mask = 1 | (hasC1 ? 2 : 0) | (hasR1 ? 4 : 0) | (hasC1 && hasR1 ? 8 : 0);
+                    else {
+                      if (b00 >= 0 && b10 >= 0 && b20 >= 0) mask |= 1;
+                      if (hasC1 && b01 >= 0 && b11 >= 0 && b21 >= 0) mask |= 2;
+                      if (hasR1 && b02 >= 0 && b12 >= 0 && b22 >= 0) mask |= 4;
+                      if (hasC1 && hasR1 && b03 >= 0 && b13 >= 0 && b23 >= 0) mask |= 8;
+                    }
+                    if (mask !== 0) unfilled -= visWriteQuadJS(scene, ch, triIdx, visId, alphaCut, tileX0, tileY0, qx, qy, b00, b10, b20, b01, b11, b21, b02, b12, b22, b03, b13, b23, mask, useAniso);
+                    b0Cur += step0X * 2.0; b1Cur += step1X * 2.0;
+                  }
+                  rb0 += step0Y * 2.0; rb1 += step1Y * 2.0;
+                }
+              }
+              blkB0 += step0X * 8.0; blkB1 += step1X * 8.0;
+            }
+            brB0 += step0Y * 8.0; brB1 += step1Y * 8.0;
+          }
         } else {
-          rasterizeTriangle(
-            r, scene, ch, triIdx, tileX0, tileY0, tileX1, tileY1,
-            useAniso, useNormal, useAlpha, lightCount,
-          );
+          for (let qy = y0; qy <= y1; qy = (qy + 2) | 0) {
+            const hasR1 = qy + 1 <= y1;
+            let b0Cur = rowB0, b1Cur = rowB1;
+            for (let qx = x0; qx <= x1; qx = (qx + 2) | 0) {
+              const hasC1 = qx + 1 <= x1;
+              const b00 = b0Cur, b10 = b1Cur, b20 = 1.0 - b00 - b10;
+              const b01 = b0Cur + step0X, b11 = b1Cur + step1X, b21 = 1.0 - b01 - b11;
+              const b02 = b0Cur + step0Y, b12 = b1Cur + step1Y, b22 = 1.0 - b02 - b12;
+              const b03 = b01 + step0Y, b13 = b11 + step1Y, b23 = 1.0 - b03 - b13;
+              let mask = 0;
+              if (b00 >= 0 && b10 >= 0 && b20 >= 0) mask |= 1;
+              if (hasC1 && b01 >= 0 && b11 >= 0 && b21 >= 0) mask |= 2;
+              if (hasR1 && b02 >= 0 && b12 >= 0 && b22 >= 0) mask |= 4;
+              if (hasC1 && hasR1 && b03 >= 0 && b13 >= 0 && b23 >= 0) mask |= 8;
+              if (mask !== 0) unfilled -= visWriteQuadJS(scene, ch, triIdx, visId, alphaCut, tileX0, tileY0, qx, qy, b00, b10, b20, b01, b11, b21, b02, b12, b22, b03, b13, b23, mask, useAniso);
+              b0Cur += step0X * 2.0; b1Cur += step1X * 2.0;
+            }
+            rowB0 += step0Y * 2.0; rowB1 += step1Y * 2.0;
+          }
+        }
+        if (unfilled <= 0) {
+          unfilled = 0;
+          if (tileMaxZ >= 1.0 || ++trisSinceHiZ >= 64) {
+            let mz = 0.0;
+            for (let ly = 0; ly < tileH; ly = (ly + 1) | 0) {
+              const off = ly << 5;
+              for (let lx = 0; lx < tileW; lx = (lx + 1) | 0) {
+                const d = _tileD[off + lx];
+                if (d > mz) mz = d;
+              }
+            }
+            tileMaxZ = mz;
+            trisSinceHiZ = 0;
+          }
         }
       }
       nodeIdx = nodes[base + BIN_NODE_NEXT] | 0;
+    }
+  }
+
+  // Phase B: Exact 1.0x Single Shade Pass
+  for (let ly = 0; ly < tileH; ly = (ly + 2) | 0) {
+    const hasR1 = (ly + 1) < tileH;
+    const qy = (tileY0 + ly) | 0;
+    const row0 = ly << 5, row1 = ((ly + 1) << 5) | 0;
+    for (let lx = 0; lx < tileW; lx = (lx + 2) | 0) {
+      const hasC1 = (lx + 1) < tileW;
+      const qx = (tileX0 + lx) | 0;
+      const id0 = _tileVis[row0 + lx] | 0;
+      const id1 = hasC1 ? (_tileVis[row0 + lx + 1] | 0) : -1;
+      const id2 = hasR1 ? (_tileVis[row1 + lx] | 0) : -1;
+      const id3 = (hasC1 && hasR1) ? (_tileVis[row1 + lx + 1] | 0) : -1;
+      if ((id0 & id1 & id2 & id3) === -1) continue;
+      const valid = 1 | (hasC1 ? 2 : 0) | (hasR1 ? 4 : 0) | (hasC1 && hasR1 ? 8 : 0);
+      if (id0 >= 0 && (!hasC1 || id1 === id0) && (!hasR1 || id2 === id0) && (!(hasC1 && hasR1) || id3 === id0)) {
+        shadeVisQuadJS(r, scene, id0, tileX0, tileY0, qx, qy, valid, useAniso, useNormal, lightCount);
+        continue;
+      }
+      let rem = valid;
+      if (id0 < 0) rem &= ~1;
+      if (hasC1 && id1 < 0) rem &= ~2;
+      if (hasR1 && id2 < 0) rem &= ~4;
+      if (hasC1 && hasR1 && id3 < 0) rem &= ~8;
+      if ((rem & 1) !== 0) {
+        let sub = 1; rem &= ~1;
+        if ((rem & 2) !== 0 && id1 === id0) { sub |= 2; rem &= ~2; }
+        if ((rem & 4) !== 0 && id2 === id0) { sub |= 4; rem &= ~4; }
+        if ((rem & 8) !== 0 && id3 === id0) { sub |= 8; rem &= ~8; }
+        shadeVisQuadJS(r, scene, id0, tileX0, tileY0, qx, qy, sub, useAniso, useNormal, lightCount);
+      }
+      if ((rem & 2) !== 0) {
+        let sub = 2; rem &= ~2;
+        if ((rem & 4) !== 0 && id2 === id1) { sub |= 4; rem &= ~4; }
+        if ((rem & 8) !== 0 && id3 === id1) { sub |= 8; rem &= ~8; }
+        shadeVisQuadJS(r, scene, id1, tileX0, tileY0, qx, qy, sub, useAniso, useNormal, lightCount);
+      }
+      if ((rem & 4) !== 0) {
+        let sub = 4; rem &= ~4;
+        if ((rem & 8) !== 0 && id3 === id2) { sub |= 8; rem &= ~8; }
+        shadeVisQuadJS(r, scene, id2, tileX0, tileY0, qx, qy, sub, useAniso, useNormal, lightCount);
+      }
+      if ((rem & 8) !== 0) {
+        shadeVisQuadJS(r, scene, id3, tileX0, tileY0, qx, qy, 8, useAniso, useNormal, lightCount);
+      }
     }
   }
 

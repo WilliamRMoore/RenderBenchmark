@@ -47,6 +47,7 @@ struct ScreenTri {
 
     int32_t  min_x, max_x, min_y, max_y; /* screen-clamped bbox, even-aligned for 2x2 quads */
     float    inv_area;
+    float    min_z;
     uint32_t material_index;
 };
 

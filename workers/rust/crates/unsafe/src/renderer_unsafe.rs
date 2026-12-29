@@ -95,6 +95,7 @@ struct ScreenTri {
     min_y: i32,
     max_y: i32,
     inv_area: f32,
+    min_z: f32,
     material_index: u32,
 }
 
@@ -712,6 +713,7 @@ unsafe fn setup_and_bin_tri(
         min_y,
         max_y,
         inv_area: 1.0 / area2,
+        min_z: min_f32(sz0, min_f32(sz1, sz2)),
         material_index: mat_idx,
     };
     ch.tri_count = ti + 1;
@@ -899,6 +901,7 @@ unsafe fn geom_bin_chunk(
                         min_y,
                         max_y,
                         inv_area: 1.0 / area2,
+                        min_z: min_f32(cz0 * iw0, min_f32(cz1 * iw1, cz2 * iw2)),
                         material_index: mat_idx,
                     };
                     ch.tri_count = ti + 1;
@@ -1183,6 +1186,469 @@ unsafe fn sample_texture_aniso(tex: &Texture, u: f32, v: f32, ap: AnisoParams) -
     (acc_r as f32 * sc, acc_g as f32 * sc, acc_b as f32 * sc, acc_a as f32 * sc)
 }
 
+const RB_VIS_EMPTY: u32 = u32::MAX;
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn compute_tile_max_z(depth: &[f32; RB_TILE_PIXELS]) -> f32 {
+    let mut v_max = _mm256_setzero_ps();
+    let ptr = depth.as_ptr();
+    let mut i = 0usize;
+    while i < RB_TILE_PIXELS {
+        v_max = _mm256_max_ps(v_max, _mm256_loadu_ps(ptr.add(i)));
+        i += 8;
+    }
+    let mut tmp = [0.0f32; 8];
+    _mm256_storeu_ps(tmp.as_mut_ptr(), v_max);
+    let mut m = tmp[0];
+    for &v in &tmp[1..] {
+        if v > m { m = v; }
+    }
+    m
+}
+
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn vis_write_tri<const HAS_ALBEDO: bool, const ALPHA_CUT: bool>(
+    depth: &mut [f32; RB_TILE_PIXELS],
+    vis: &mut [u32; RB_TILE_PIXELS],
+    scene: &Scene,
+    tri: &ScreenTri,
+    vis_id: u32,
+    tile_x0: i32,
+    tile_y0: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    use_aniso: bool,
+    unfilled: &mut u32,
+) {
+    let mat = scene.materials.get_unchecked(tri.material_index as usize);
+    if ALPHA_CUT && !HAS_ALBEDO && mat.base_color[3] < 0.5 {
+        return;
+    }
+    let inv_area = tri.inv_area;
+    let step0_x = (tri.sy[1] - tri.sy[2]) * inv_area;
+    let step0_y = (tri.sx[2] - tri.sx[1]) * inv_area;
+    let step1_x = (tri.sy[2] - tri.sy[0]) * inv_area;
+    let step1_y = (tri.sx[0] - tri.sx[2]) * inv_area;
+    let spx = x0 as f32 + 0.5;
+    let spy = y0 as f32 + 0.5;
+    let row_b0 = ((tri.sx[2] - tri.sx[1]) * (spy - tri.sy[1]) - (tri.sy[2] - tri.sy[1]) * (spx - tri.sx[1])) * inv_area;
+    let row_b1 = ((tri.sx[0] - tri.sx[2]) * (spy - tri.sy[2]) - (tri.sy[0] - tri.sy[2]) * (spx - tri.sx[2])) * inv_area;
+
+    let v_dx_off = _mm_set_ps(step0_x + step0_y, step0_y, step0_x, 0.0);
+    let v_dy_off = _mm_set_ps(step1_x + step1_y, step1_y, step1_x, 0.0);
+    let v_zero = _mm_setzero_ps();
+    let v_one = _mm_set1_ps(1.0);
+    let v_sz0 = _mm_set1_ps(tri.sz[0]);
+    let v_sz1 = _mm_set1_ps(tri.sz[1]);
+    let v_sz2 = _mm_set1_ps(tri.sz[2]);
+
+    let dp = depth.as_mut_ptr();
+    let vp = vis.as_mut_ptr();
+
+    let mut process_quad = |qx: i32, qy: i32, b0_cur: f32, b1_cur: f32, bound_mask: u32, trivial_in: bool| {
+        let vb0 = _mm_add_ps(_mm_set1_ps(b0_cur), v_dx_off);
+        let vb1 = _mm_add_ps(_mm_set1_ps(b1_cur), v_dy_off);
+        let vb2 = _mm_sub_ps(_mm_sub_ps(v_one, vb0), vb1);
+        let mut mask = bound_mask;
+        if !trivial_in {
+            let cov = _mm_and_ps(_mm_cmpge_ps(vb0, v_zero), _mm_and_ps(_mm_cmpge_ps(vb1, v_zero), _mm_cmpge_ps(vb2, v_zero)));
+            mask &= _mm_movemask_ps(cov) as u32;
+            if mask == 0 {
+                return;
+            }
+        }
+        let vz = _mm_fmadd_ps(vb0, v_sz0, _mm_fmadd_ps(vb1, v_sz1, _mm_mul_ps(vb2, v_sz2)));
+        let mut qz = [0.0f32; 4];
+        _mm_storeu_ps(qz.as_mut_ptr(), vz);
+        let ly = (qy - tile_y0) as usize;
+        let lx = (qx - tile_x0) as usize;
+        let base = (ly << RB_TILE_SHIFT) | lx;
+        let qpidx = [base, base + 1, base + RB_TILE_SIZE, base + RB_TILE_SIZE + 1];
+
+        if ALPHA_CUT && HAS_ALBEDO {
+            let mut survive = 0u32;
+            for p in 0..4 {
+                if (mask & (1u32 << p)) != 0 {
+                    let z = qz[p];
+                    let pidx = qpidx[p] & (RB_TILE_PIXELS - 1);
+                    if z >= 0.0 && z <= 1.0 && z < *dp.add(pidx) {
+                        survive |= 1u32 << p;
+                    }
+                }
+            }
+            if survive == 0 {
+                return;
+            }
+            let v_iw0 = _mm_set1_ps(tri.inv_w[0]); let v_iw1 = _mm_set1_ps(tri.inv_w[1]); let v_iw2 = _mm_set1_ps(tri.inv_w[2]);
+            let v_u0 = _mm_set1_ps(tri.u_ow[0]); let v_u1 = _mm_set1_ps(tri.u_ow[1]); let v_u2 = _mm_set1_ps(tri.u_ow[2]);
+            let v_v0 = _mm_set1_ps(tri.v_ow[0]); let v_v1 = _mm_set1_ps(tri.v_ow[1]); let v_v2 = _mm_set1_ps(tri.v_ow[2]);
+            let vw = simd4_rcp(_mm_fmadd_ps(vb0, v_iw0, _mm_fmadd_ps(vb1, v_iw1, _mm_mul_ps(vb2, v_iw2))));
+            let vu = _mm_mul_ps(_mm_fmadd_ps(vb0, v_u0, _mm_fmadd_ps(vb1, v_u1, _mm_mul_ps(vb2, v_u2))), vw);
+            let vv = _mm_mul_ps(_mm_fmadd_ps(vb0, v_v0, _mm_fmadd_ps(vb1, v_v1, _mm_mul_ps(vb2, v_v2))), vw);
+            let mut qu = [0.0f32; 4];
+            let mut qv = [0.0f32; 4];
+            _mm_storeu_ps(qu.as_mut_ptr(), vu);
+            _mm_storeu_ps(qv.as_mut_ptr(), vv);
+            let atex = scene.textures.get_unchecked(mat.albedo_tex as usize);
+            let ap = compute_aniso_params(atex, qu[1] - qu[0], qv[1] - qv[0], qu[2] - qu[0], qv[2] - qv[0], use_aniso);
+            let base_a = mat.base_color[3];
+            while survive != 0 {
+                let p = survive.trailing_zeros() as usize;
+                survive &= survive - 1;
+                let (_, _, _, sa) = sample_texture_aniso(atex, qu[p], qv[p], ap);
+                if base_a * sa < 0.5 {
+                    continue;
+                }
+                let pidx = qpidx[p] & (RB_TILE_PIXELS - 1);
+                if *unfilled != 0 && *dp.add(pidx) == 1.0 {
+                    *unfilled -= 1;
+                }
+                *dp.add(pidx) = qz[p];
+                *vp.add(pidx) = vis_id;
+            }
+        } else {
+            while mask != 0 {
+                let p = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let z = qz[p];
+                let pidx = qpidx[p] & (RB_TILE_PIXELS - 1);
+                if z >= 0.0 && z <= 1.0 && z < *dp.add(pidx) {
+                    if *unfilled != 0 && *dp.add(pidx) == 1.0 {
+                        *unfilled -= 1;
+                    }
+                    *dp.add(pidx) = z;
+                    *vp.add(pidx) = vis_id;
+                }
+            }
+        }
+    };
+
+    /* Hierarchical 8x8 block accept/reject */
+    if (x1 - x0) >= 7 && (y1 - y0) >= 7 {
+        let mut block_row_b0 = row_b0;
+        let mut block_row_b1 = row_b1;
+        let mut by = y0;
+        while by <= y1 {
+            let by_end = min_i32(by + 7, y1);
+            let dy = (by_end - by) as f32;
+            let mut blk_b0 = block_row_b0;
+            let mut blk_b1 = block_row_b1;
+            let mut bx = x0;
+            while bx <= x1 {
+                let bx_end = min_i32(bx + 7, x1);
+                let dx = (bx_end - bx) as f32;
+
+                let c00_0 = blk_b0;
+                let c00_1 = blk_b1;
+                let c00_2 = 1.0 - c00_0 - c00_1;
+                let c10_0 = blk_b0 + step0_x * dx;
+                let c10_1 = blk_b1 + step1_x * dx;
+                let c10_2 = 1.0 - c10_0 - c10_1;
+                let c01_0 = blk_b0 + step0_y * dy;
+                let c01_1 = blk_b1 + step1_y * dy;
+                let c01_2 = 1.0 - c01_0 - c01_1;
+                let c11_0 = c10_0 + step0_y * dy;
+                let c11_1 = c10_1 + step1_y * dy;
+                let c11_2 = 1.0 - c11_0 - c11_1;
+
+                if (c00_0 < 0.0 && c10_0 < 0.0 && c01_0 < 0.0 && c11_0 < 0.0)
+                    || (c00_1 < 0.0 && c10_1 < 0.0 && c01_1 < 0.0 && c11_1 < 0.0)
+                    || (c00_2 < 0.0 && c10_2 < 0.0 && c01_2 < 0.0 && c11_2 < 0.0)
+                {
+                    blk_b0 += step0_x * 8.0;
+                    blk_b1 += step1_x * 8.0;
+                    bx += 8;
+                    continue;
+                }
+                let trivial_in = (c00_0 >= 0.0 && c10_0 >= 0.0 && c01_0 >= 0.0 && c11_0 >= 0.0)
+                    && (c00_1 >= 0.0 && c10_1 >= 0.0 && c01_1 >= 0.0 && c11_1 >= 0.0)
+                    && (c00_2 >= 0.0 && c10_2 >= 0.0 && c01_2 >= 0.0 && c11_2 >= 0.0);
+
+                let mut rb0 = blk_b0;
+                let mut rb1 = blk_b1;
+                let mut qy = by;
+                while qy <= by_end {
+                    let y_mask = if qy + 1 <= by_end { 0xFu32 } else { 0x3u32 };
+                    let mut b0_cur = rb0;
+                    let mut b1_cur = rb1;
+                    let mut qx = bx;
+                    while qx <= bx_end {
+                        let x_mask = if qx + 1 <= bx_end { 0xFu32 } else { 0x5u32 };
+                        process_quad(qx, qy, b0_cur, b1_cur, x_mask & y_mask, trivial_in);
+                        b0_cur += step0_x * 2.0;
+                        b1_cur += step1_x * 2.0;
+                        qx += 2;
+                    }
+                    rb0 += step0_y * 2.0;
+                    rb1 += step1_y * 2.0;
+                    qy += 2;
+                }
+                blk_b0 += step0_x * 8.0;
+                blk_b1 += step1_x * 8.0;
+                bx += 8;
+            }
+            block_row_b0 += step0_y * 8.0;
+            block_row_b1 += step1_y * 8.0;
+            by += 8;
+        }
+        return;
+    }
+
+    let mut rb0 = row_b0;
+    let mut rb1 = row_b1;
+    let mut qy = y0;
+    while qy <= y1 {
+        let y_mask = if qy + 1 <= y1 { 0xFu32 } else { 0x3u32 };
+        let mut b0_cur = rb0;
+        let mut b1_cur = rb1;
+        let mut qx = x0;
+        while qx <= x1 {
+            let x_mask = if qx + 1 <= x1 { 0xFu32 } else { 0x5u32 };
+            process_quad(qx, qy, b0_cur, b1_cur, x_mask & y_mask, false);
+            b0_cur += step0_x * 2.0;
+            b1_cur += step1_x * 2.0;
+            qx += 2;
+        }
+        rb0 += step0_y * 2.0;
+        rb1 += step1_y * 2.0;
+        qy += 2;
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn shade_vis_quad<const HAS_ALBEDO: bool, const HAS_NORMAL: bool, const HAS_EMISS: bool>(
+    tile: &mut TileTarget,
+    scene: &Scene,
+    tri: &ScreenTri,
+    lights: &[PreparedLight],
+    cam_pos: Vec3,
+    qx: i32,
+    qy: i32,
+    ly: usize,
+    lx: usize,
+    mask: u32,
+    use_aniso: bool,
+) {
+    let mat = scene.materials.get_unchecked(tri.material_index as usize);
+    let inv_area = tri.inv_area;
+    let step0_x = (tri.sy[1] - tri.sy[2]) * inv_area;
+    let step0_y = (tri.sx[2] - tri.sx[1]) * inv_area;
+    let step1_x = (tri.sy[2] - tri.sy[0]) * inv_area;
+    let step1_y = (tri.sx[0] - tri.sx[2]) * inv_area;
+    let spx = qx as f32 + 0.5;
+    let spy = qy as f32 + 0.5;
+    let b0_0 = ((tri.sx[2] - tri.sx[1]) * (spy - tri.sy[1]) - (tri.sy[2] - tri.sy[1]) * (spx - tri.sx[1])) * inv_area;
+    let b1_0 = ((tri.sx[0] - tri.sx[2]) * (spy - tri.sy[2]) - (tri.sy[0] - tri.sy[2]) * (spx - tri.sx[2])) * inv_area;
+
+    let vb0 = _mm_add_ps(_mm_set1_ps(b0_0), _mm_set_ps(step0_x + step0_y, step0_y, step0_x, 0.0));
+    let vb1 = _mm_add_ps(_mm_set1_ps(b1_0), _mm_set_ps(step1_x + step1_y, step1_y, step1_x, 0.0));
+    let v_zero = _mm_setzero_ps();
+    let v_one = _mm_set1_ps(1.0);
+    let v_half = _mm_set1_ps(0.5);
+    let v_eps = _mm_set1_ps(1e-12);
+    let v_spec_s = _mm_set1_ps(0.22);
+    let v_d2_off = _mm_set1_ps(0.25);
+    let vb2 = _mm_sub_ps(_mm_sub_ps(v_one, vb0), vb1);
+
+    let vw = simd4_rcp(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.inv_w[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.inv_w[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.inv_w[2])))));
+    let vu = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.u_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.u_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.u_ow[2])))), vw);
+    let vv = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.v_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.v_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.v_ow[2])))), vw);
+    let mut qu = [0.0f32; 4];
+    let mut qv = [0.0f32; 4];
+    _mm_storeu_ps(qu.as_mut_ptr(), vu);
+    _mm_storeu_ps(qv.as_mut_ptr(), vv);
+
+    let mut ar = [mat.base_color[0]; 4];
+    let mut ag = [mat.base_color[1]; 4];
+    let mut ab = [mat.base_color[2]; 4];
+    let mut mip_lvl = 0usize;
+
+    if HAS_ALBEDO || HAS_NORMAL {
+        let tex_ref = if HAS_ALBEDO {
+            scene.textures.get_unchecked(mat.albedo_tex as usize)
+        } else {
+            scene.textures.get_unchecked(mat.normal_tex as usize)
+        };
+        let ap = compute_aniso_params(tex_ref, qu[1] - qu[0], qv[1] - qv[0], qu[2] - qu[0], qv[2] - qv[0], use_aniso);
+        mip_lvl = ap.mip_level;
+        if HAS_ALBEDO {
+            let mut m = mask;
+            while m != 0 {
+                let p = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let (sr, sg, sb, _) = sample_texture_aniso(tex_ref, qu[p], qv[p], ap);
+                ar[p] *= sr;
+                ag[p] *= sg;
+                ab[p] *= sb;
+            }
+        }
+    }
+
+    let v_ar = _mm_loadu_ps(ar.as_ptr());
+    let v_ag = _mm_loadu_ps(ag.as_ptr());
+    let v_ab = _mm_loadu_ps(ab.as_ptr());
+    let v_lr = _mm_mul_ps(v_ar, v_ar);
+    let v_lg = _mm_mul_ps(v_ag, v_ag);
+    let v_lb = _mm_mul_ps(v_ab, v_ab);
+
+    let v_wpx = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.wx_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.wx_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.wx_ow[2])))), vw);
+    let v_wpy = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.wy_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.wy_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.wy_ow[2])))), vw);
+    let v_wpz = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.wz_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.wz_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.wz_ow[2])))), vw);
+
+    let mut v_nx = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.nx_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.nx_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.nx_ow[2])))), vw);
+    let mut v_ny = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.ny_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.ny_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.ny_ow[2])))), vw);
+    let mut v_nz = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.nz_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.nz_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.nz_ow[2])))), vw);
+    {
+        let l2 = simd4_dot3(v_nx, v_ny, v_nz, v_nx, v_ny, v_nz);
+        let ok = _mm_cmpgt_ps(l2, v_eps);
+        let inv = simd4_rsqrt(_mm_max_ps(l2, v_eps));
+        v_nx = simd4_select(ok, _mm_mul_ps(v_nx, inv), v_zero);
+        v_ny = simd4_select(ok, _mm_mul_ps(v_ny, inv), v_one);
+        v_nz = simd4_select(ok, _mm_mul_ps(v_nz, inv), v_zero);
+    }
+
+    if HAS_NORMAL {
+        let ntex = scene.textures.get_unchecked(mat.normal_tex as usize);
+        let nmip = ntex.mips.get_unchecked(mip_lvl.min(ntex.mip_count - 1));
+        let mut tnx = [0.0f32; 4];
+        let mut tny = [0.0f32; 4];
+        let mut tnz = [1.0f32; 4];
+        let mut m = mask;
+        while m != 0 {
+            let p = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let (nr, ng, nb, _) = sample_mip_bilinear(nmip, qu[p], qv[p]);
+            tnx[p] = nr * 2.0 - 1.0;
+            tny[p] = ng * 2.0 - 1.0;
+            tnz[p] = nb * 2.0 - 1.0;
+        }
+        let v_tnx = _mm_loadu_ps(tnx.as_ptr());
+        let v_tny = _mm_loadu_ps(tny.as_ptr());
+        let v_tnz = _mm_loadu_ps(tnz.as_ptr());
+        let mut v_tx = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.tx_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.tx_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.tx_ow[2])))), vw);
+        let mut v_ty = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.ty_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.ty_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.ty_ow[2])))), vw);
+        let mut v_tz = _mm_mul_ps(_mm_fmadd_ps(vb0, _mm_set1_ps(tri.tz_ow[0]), _mm_fmadd_ps(vb1, _mm_set1_ps(tri.tz_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.tz_ow[2])))), vw);
+        let ndt = simd4_dot3(v_nx, v_ny, v_nz, v_tx, v_ty, v_tz);
+        v_tx = _mm_fnmadd_ps(ndt, v_nx, v_tx);
+        v_ty = _mm_fnmadd_ps(ndt, v_ny, v_ty);
+        v_tz = _mm_fnmadd_ps(ndt, v_nz, v_tz);
+        {
+            let l2 = simd4_dot3(v_tx, v_ty, v_tz, v_tx, v_ty, v_tz);
+            let ok = _mm_cmpgt_ps(l2, v_eps);
+            let inv = simd4_rsqrt(_mm_max_ps(l2, v_eps));
+            v_tx = simd4_select(ok, _mm_mul_ps(v_tx, inv), v_zero);
+            v_ty = simd4_select(ok, _mm_mul_ps(v_ty, inv), v_one);
+            v_tz = simd4_select(ok, _mm_mul_ps(v_tz, inv), v_zero);
+        }
+        let v_tan_w = _mm_set1_ps(tri.tan_w);
+        let v_bx = _mm_mul_ps(_mm_fnmadd_ps(v_nz, v_ty, _mm_mul_ps(v_ny, v_tz)), v_tan_w);
+        let v_by = _mm_mul_ps(_mm_fnmadd_ps(v_nx, v_tz, _mm_mul_ps(v_nz, v_tx)), v_tan_w);
+        let v_bz = _mm_mul_ps(_mm_fnmadd_ps(v_ny, v_tx, _mm_mul_ps(v_nx, v_ty)), v_tan_w);
+        let pnx = _mm_fmadd_ps(v_tx, v_tnx, _mm_fmadd_ps(v_bx, v_tny, _mm_mul_ps(v_nx, v_tnz)));
+        let pny = _mm_fmadd_ps(v_ty, v_tnx, _mm_fmadd_ps(v_by, v_tny, _mm_mul_ps(v_ny, v_tnz)));
+        let pnz = _mm_fmadd_ps(v_tz, v_tnx, _mm_fmadd_ps(v_bz, v_tny, _mm_mul_ps(v_nz, v_tnz)));
+        let l2 = simd4_dot3(pnx, pny, pnz, pnx, pny, pnz);
+        let ok = _mm_cmpgt_ps(l2, v_eps);
+        let inv = simd4_rsqrt(_mm_max_ps(l2, v_eps));
+        v_nx = simd4_select(ok, _mm_mul_ps(pnx, inv), v_zero);
+        v_ny = simd4_select(ok, _mm_mul_ps(pny, inv), v_one);
+        v_nz = simd4_select(ok, _mm_mul_ps(pnz, inv), v_zero);
+    }
+
+    let v_hemi = _mm_fmadd_ps(v_ny, v_half, v_half);
+    let mut v_or = _mm_mul_ps(v_lr, _mm_fmadd_ps(_mm_set1_ps(0.14), v_hemi, _mm_set1_ps(0.10)));
+    let mut v_og = _mm_mul_ps(v_lg, _mm_fmadd_ps(_mm_set1_ps(0.15), v_hemi, _mm_set1_ps(0.11)));
+    let mut v_ob = _mm_mul_ps(v_lb, _mm_fmadd_ps(_mm_set1_ps(0.16), v_hemi, _mm_set1_ps(0.14)));
+
+    let mut v_vx = _mm_sub_ps(_mm_set1_ps(cam_pos.x), v_wpx);
+    let mut v_vy = _mm_sub_ps(_mm_set1_ps(cam_pos.y), v_wpy);
+    let mut v_vz = _mm_sub_ps(_mm_set1_ps(cam_pos.z), v_wpz);
+    {
+        let l2 = simd4_dot3(v_vx, v_vy, v_vz, v_vx, v_vy, v_vz);
+        let ok = _mm_cmpgt_ps(l2, v_eps);
+        let inv = simd4_rsqrt(_mm_max_ps(l2, v_eps));
+        v_vx = simd4_select(ok, _mm_mul_ps(v_vx, inv), v_zero);
+        v_vy = simd4_select(ok, _mm_mul_ps(v_vy, inv), v_one);
+        v_vz = simd4_select(ok, _mm_mul_ps(v_vz, inv), v_zero);
+    }
+
+    for lgt in lights {
+        let (v_lx, v_ly, v_lz, v_atten) = if lgt.light_type == RB_LIGHT_DIRECTIONAL {
+            (_mm_set1_ps(lgt.px), _mm_set1_ps(lgt.py), _mm_set1_ps(lgt.pz), _mm_set1_ps(lgt.intensity))
+        } else {
+            let tlx = _mm_sub_ps(_mm_set1_ps(lgt.px), v_wpx);
+            let tly = _mm_sub_ps(_mm_set1_ps(lgt.py), v_wpy);
+            let tlz = _mm_sub_ps(_mm_set1_ps(lgt.pz), v_wpz);
+            let d2 = _mm_add_ps(simd4_dot3(tlx, tly, tlz, tlx, tly, tlz), v_d2_off);
+            let inv = simd4_rsqrt(d2);
+            (_mm_mul_ps(tlx, inv), _mm_mul_ps(tly, inv), _mm_mul_ps(tlz, inv), _mm_mul_ps(_mm_set1_ps(lgt.intensity), simd4_rcp(d2)))
+        };
+        let v_ndl = _mm_max_ps(simd4_dot3(v_nx, v_ny, v_nz, v_lx, v_ly, v_lz), v_zero);
+        let v_lit = _mm_cmpgt_ps(v_ndl, v_zero);
+        if _mm_movemask_ps(v_lit) != 0 {
+            let mut v_hx = _mm_add_ps(v_lx, v_vx);
+            let mut v_hy = _mm_add_ps(v_ly, v_vy);
+            let mut v_hz = _mm_add_ps(v_lz, v_vz);
+            let hl2 = simd4_dot3(v_hx, v_hy, v_hz, v_hx, v_hy, v_hz);
+            let hok = _mm_cmpgt_ps(hl2, v_eps);
+            let hinv = simd4_rsqrt(_mm_max_ps(hl2, v_eps));
+            v_hx = simd4_select(hok, _mm_mul_ps(v_hx, hinv), v_zero);
+            v_hy = simd4_select(hok, _mm_mul_ps(v_hy, hinv), v_one);
+            v_hz = simd4_select(hok, _mm_mul_ps(v_hz, hinv), v_zero);
+
+            let v_ndh = _mm_max_ps(simd4_dot3(v_nx, v_ny, v_nz, v_hx, v_hy, v_hz), v_zero);
+            let mut sp = _mm_mul_ps(v_ndh, v_ndh);
+            sp = _mm_mul_ps(sp, sp);
+            sp = _mm_mul_ps(sp, sp);
+            sp = _mm_mul_ps(sp, sp);
+            sp = _mm_mul_ps(sp, sp);
+            sp = _mm_mul_ps(sp, v_spec_s);
+
+            let v_diff = _mm_mul_ps(v_ndl, v_atten);
+            let v_sp = simd4_select(v_lit, _mm_mul_ps(sp, v_atten), v_zero);
+            v_or = _mm_fmadd_ps(_mm_fmadd_ps(v_lr, v_diff, v_sp), _mm_set1_ps(lgt.cr), v_or);
+            v_og = _mm_fmadd_ps(_mm_fmadd_ps(v_lg, v_diff, v_sp), _mm_set1_ps(lgt.cg), v_og);
+            v_ob = _mm_fmadd_ps(_mm_fmadd_ps(v_lb, v_diff, v_sp), _mm_set1_ps(lgt.cb), v_ob);
+        }
+    }
+
+    let mut or_a = [0.0f32; 4];
+    let mut og_a = [0.0f32; 4];
+    let mut ob_a = [0.0f32; 4];
+    _mm_storeu_ps(or_a.as_mut_ptr(), v_or);
+    _mm_storeu_ps(og_a.as_mut_ptr(), v_og);
+    _mm_storeu_ps(ob_a.as_mut_ptr(), v_ob);
+
+    let rp = tile.cr.as_mut_ptr();
+    let gp = tile.cg.as_mut_ptr();
+    let bp = tile.cb.as_mut_ptr();
+    let base = (ly << RB_TILE_SHIFT) | lx;
+    let qpidx = [base, base + 1, base + RB_TILE_SIZE, base + RB_TILE_SIZE + 1];
+    let mut m = mask;
+    while m != 0 {
+        let p = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let mut r = or_a[p];
+        let mut g = og_a[p];
+        let mut b = ob_a[p];
+        if HAS_EMISS {
+            let etex = scene.textures.get_unchecked(mat.emissive_tex as usize);
+            let (er, eg, eb, _) = sample_mip_bilinear(etex.mips.get_unchecked(0), qu[p], qv[p]);
+            r += er * er;
+            g += eg * eg;
+            b += eb * eb;
+        }
+        let pidx = qpidx[p] & (RB_TILE_PIXELS - 1);
+        *rp.add(pidx) = r;
+        *gp.add(pidx) = g;
+        *bp.add(pidx) = b;
+    }
+}
+
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn rasterize_single_tile(
@@ -1203,40 +1669,135 @@ unsafe fn rasterize_single_tile(
     let tile_y0 = (ty << RB_TILE_SHIFT) as i32;
     let tile_x1 = min_i32(tile_x0 + RB_TILE_SIZE as i32 - 1, width as i32 - 1);
     let tile_y1 = min_i32(tile_y0 + RB_TILE_SIZE as i32 - 1, height as i32 - 1);
+    let tw = (tile_x1 - tile_x0 + 1) as usize;
+    let th = (tile_y1 - tile_y0 + 1) as usize;
 
     let use_aniso = (pass_flags & RB_PASS_ANISO) != 0;
     let use_normal = (pass_flags & RB_PASS_NORMALMAP) != 0;
     let use_alpha = (pass_flags & RB_PASS_ALPHA) != 0;
 
-    for ch in chunks {
+    let mut t_depth = [1.0f32; RB_TILE_PIXELS];
+    let mut t_vis = [RB_VIS_EMPTY; RB_TILE_PIXELS];
+    let mut unfilled = (tw * th) as u32;
+    let mut tile_max_z = 1.0f32;
+    let mut tris_since_hiz = 0u32;
+
+    for (ci, ch) in chunks.iter().enumerate() {
         let mut ni = ch.bins.get_unchecked(tile_idx).head;
         while ni != NONE_IDX {
             let node = ch.nodes.get_unchecked(ni as usize);
             let cnt = node.count as usize;
             for k in 0..cnt {
-                let tri = ch.tris.get_unchecked(*node.indices.get_unchecked(k) as usize);
-                let mat = scene.materials.get_unchecked(tri.material_index as usize);
-                let has_a = mat.albedo_tex >= 0 && (mat.albedo_tex as usize) < scene.textures.len();
-                let has_n = use_normal && mat.normal_tex >= 0 && (mat.normal_tex as usize) < scene.textures.len();
-                let has_e = mat.emissive_tex >= 0 && (mat.emissive_tex as usize) < scene.textures.len();
-                let alpha = use_alpha && (mat.flags & RB_MAT_ALPHA_CUTOUT) != 0;
+                let local_idx = *node.indices.get_unchecked(k);
+                let tri = ch.tris.get_unchecked(local_idx as usize);
 
-                match (has_a, has_n, alpha, has_e) {
-                    (true, true, false, false) => rasterize_tri::<true, true, false, false>(tile, scene, tri, lights, cam_pos, tile_x0, tile_y0, tile_x1, tile_y1, use_aniso),
-                    (true, true, true, false) => rasterize_tri::<true, true, true, false>(tile, scene, tri, lights, cam_pos, tile_x0, tile_y0, tile_x1, tile_y1, use_aniso),
-                    (true, false, false, false) => rasterize_tri::<true, false, false, false>(tile, scene, tri, lights, cam_pos, tile_x0, tile_y0, tile_x1, tile_y1, use_aniso),
-                    (true, false, true, false) => rasterize_tri::<true, false, true, false>(tile, scene, tri, lights, cam_pos, tile_x0, tile_y0, tile_x1, tile_y1, use_aniso),
-                    _ => {
-                        if has_a && has_n {
-                            rasterize_tri::<true, true, true, true>(tile, scene, tri, lights, cam_pos, tile_x0, tile_y0, tile_x1, tile_y1, use_aniso);
-                        } else {
-                            rasterize_tri::<false, false, false, false>(tile, scene, tri, lights, cam_pos, tile_x0, tile_y0, tile_x1, tile_y1, use_aniso);
-                        }
+                if tile_max_z < 1.0 && tri.min_z >= tile_max_z {
+                    continue;
+                }
+                let x0 = max_i32(tile_x0, tri.min_x) & !1;
+                let y0 = max_i32(tile_y0, tri.min_y) & !1;
+                let x1 = min_i32(tile_x1, tri.max_x);
+                let y1 = min_i32(tile_y1, tri.max_y);
+                if x0 > x1 || y0 > y1 {
+                    continue;
+                }
+
+                let mat = scene.materials.get_unchecked(tri.material_index as usize);
+                let alpha = use_alpha && (mat.flags & RB_MAT_ALPHA_CUTOUT) != 0;
+                let has_a = mat.albedo_tex >= 0 && (mat.albedo_tex as usize) < scene.textures.len();
+                let vis_id = ((ci as u32) << 24) | local_idx;
+
+                if !alpha {
+                    vis_write_tri::<false, false>(&mut t_depth, &mut t_vis, scene, tri, vis_id, tile_x0, tile_y0, x0, y0, x1, y1, use_aniso, &mut unfilled);
+                } else if has_a {
+                    vis_write_tri::<true, true>(&mut t_depth, &mut t_vis, scene, tri, vis_id, tile_x0, tile_y0, x0, y0, x1, y1, use_aniso, &mut unfilled);
+                } else {
+                    vis_write_tri::<false, true>(&mut t_depth, &mut t_vis, scene, tri, vis_id, tile_x0, tile_y0, x0, y0, x1, y1, use_aniso, &mut unfilled);
+                }
+
+                if unfilled == 0 {
+                    tris_since_hiz += 1;
+                    if tile_max_z >= 1.0 || tris_since_hiz >= 64 {
+                        tile_max_z = compute_tile_max_z(&t_depth);
+                        tris_since_hiz = 0;
                     }
                 }
             }
             ni = node.next;
         }
+    }
+
+    let dispatch = |tile: &mut TileTarget, vis_id: u32, qx: i32, qy: i32, ly: usize, lx: usize, mask: u32| {
+        let ci = (vis_id >> 24) as usize;
+        let li = (vis_id & 0x00FF_FFFF) as usize;
+        let tri = chunks.get_unchecked(ci).tris.get_unchecked(li);
+        let mat = scene.materials.get_unchecked(tri.material_index as usize);
+        let has_a = mat.albedo_tex >= 0 && (mat.albedo_tex as usize) < scene.textures.len();
+        let has_n = use_normal && mat.normal_tex >= 0 && (mat.normal_tex as usize) < scene.textures.len();
+        let has_e = mat.emissive_tex >= 0 && (mat.emissive_tex as usize) < scene.textures.len();
+        match (has_a, has_n, has_e) {
+            (false, false, false) => shade_vis_quad::<false, false, false>(tile, scene, tri, lights, cam_pos, qx, qy, ly, lx, mask, use_aniso),
+            (true, false, false) => shade_vis_quad::<true, false, false>(tile, scene, tri, lights, cam_pos, qx, qy, ly, lx, mask, use_aniso),
+            (false, true, false) => shade_vis_quad::<false, true, false>(tile, scene, tri, lights, cam_pos, qx, qy, ly, lx, mask, use_aniso),
+            (true, true, false) => shade_vis_quad::<true, true, false>(tile, scene, tri, lights, cam_pos, qx, qy, ly, lx, mask, use_aniso),
+            (false, false, true) => shade_vis_quad::<false, false, true>(tile, scene, tri, lights, cam_pos, qx, qy, ly, lx, mask, use_aniso),
+            (true, false, true) => shade_vis_quad::<true, false, true>(tile, scene, tri, lights, cam_pos, qx, qy, ly, lx, mask, use_aniso),
+            (false, true, true) => shade_vis_quad::<false, true, true>(tile, scene, tri, lights, cam_pos, qx, qy, ly, lx, mask, use_aniso),
+            (true, true, true) => shade_vis_quad::<true, true, true>(tile, scene, tri, lights, cam_pos, qx, qy, ly, lx, mask, use_aniso),
+        }
+    };
+
+    let mut ly = 0usize;
+    while ly < th {
+        let y_mask = if ly + 1 < th { 0xFu32 } else { 0x3u32 };
+        let qy = tile_y0 + ly as i32;
+        let row0 = ly << RB_TILE_SHIFT;
+        let row1 = (ly + 1) << RB_TILE_SHIFT;
+        let mut lx = 0usize;
+        while lx < tw {
+            let x_mask = if lx + 1 < tw { 0xFu32 } else { 0x5u32 };
+            let valid = x_mask & y_mask;
+            let qx = tile_x0 + lx as i32;
+
+            let id0 = t_vis[row0 + lx];
+            let id1 = if (valid & 2) != 0 { t_vis[row0 + lx + 1] } else { RB_VIS_EMPTY };
+            let id2 = if (valid & 4) != 0 { t_vis[row1 + lx] } else { RB_VIS_EMPTY };
+            let id3 = if (valid & 8) != 0 { t_vis[row1 + lx + 1] } else { RB_VIS_EMPTY };
+
+            if (id0 & id1 & id2 & id3) == RB_VIS_EMPTY {
+                lx += 2;
+                continue;
+            }
+            if id0 != RB_VIS_EMPTY
+                && ((valid & 2) == 0 || id1 == id0)
+                && ((valid & 4) == 0 || id2 == id0)
+                && ((valid & 8) == 0 || id3 == id0)
+            {
+                dispatch(tile, id0, qx, qy, ly, lx, valid);
+                lx += 2;
+                continue;
+            }
+            let ids = [id0, id1, id2, id3];
+            let mut rem = valid;
+            while rem != 0 {
+                let first = rem.trailing_zeros() as usize;
+                let tid = ids[first];
+                if tid == RB_VIS_EMPTY {
+                    rem &= !(1u32 << first);
+                    continue;
+                }
+                let mut sub = 0u32;
+                for p in first..4 {
+                    if (rem & (1u32 << p)) != 0 && ids[p] == tid {
+                        sub |= 1u32 << p;
+                    }
+                }
+                rem &= !sub;
+                dispatch(tile, tid, qx, qy, ly, lx, sub);
+            }
+            lx += 2;
+        }
+        ly += 2;
     }
 }
 

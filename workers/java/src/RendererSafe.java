@@ -108,8 +108,9 @@ public final class RendererSafe {
         final float[] qob = new float[4];
         final float[] tmpRgb = new float[4];
 
-        // 16 KB L1d-resident per-worker TileTarget (fused clear + local raster + flush)
+        // 16 KB L1d-resident per-worker TileTarget + 4 KB VisBuffer
         final float[] tileD = new float[1024];
+        final int[]   tileVis = new int[1024];
         final float[] tileR = new float[1024];
         final float[] tileG = new float[1024];
         final float[] tileB = new float[1024];
@@ -1282,6 +1283,306 @@ public final class RendererSafe {
         }
     }
 
+    private static final int VIS_EMPTY = -1;
+
+    private static float computeTileMaxZ(float[] depth, int tileW, int tileH) {
+        float maxZ = 0.0f;
+        for (int ly = 0; ly < tileH; ly++) {
+            int row = ly << 5;
+            for (int lx = 0; lx < tileW; lx++) {
+                float z = depth[row + lx];
+                if (z > maxZ) maxZ = z;
+            }
+        }
+        return maxZ;
+    }
+
+    private int visWriteQuad(
+        Scene scene, float[] tf, int fb, int visId, int matIdx, boolean alphaCut,
+        float[] depth, int[] vis, int row0, int row1, int qx, int tMinX,
+        float b00, float b10, float b20, float b01, float b11, float b21,
+        float b02, float b12, float b22, float b03, float b13, float b23,
+        boolean m0, boolean m1, boolean m2, boolean m3,
+        boolean enableAniso, float[] tmpRgb, int unfilled
+    ) {
+        float sz0 = tf[fb + TF_SZ0], sz1 = tf[fb + TF_SZ1], sz2 = tf[fb + TF_SZ2];
+        int p0 = row0 + (qx - tMinX), p1 = p0 + 1, p2 = row1 + (qx - tMinX), p3 = p2 + 1;
+        float z0 = 0f, z1 = 0f, z2 = 0f, z3 = 0f;
+        if (m0) { z0 = b00 * sz0 + b10 * sz1 + b20 * sz2; if (z0 < 0f || z0 > 1f || z0 >= depth[p0]) m0 = false; }
+        if (m1) { z1 = b01 * sz0 + b11 * sz1 + b21 * sz2; if (z1 < 0f || z1 > 1f || z1 >= depth[p1]) m1 = false; }
+        if (m2) { z2 = b02 * sz0 + b12 * sz1 + b22 * sz2; if (z2 < 0f || z2 > 1f || z2 >= depth[p2]) m2 = false; }
+        if (m3) { z3 = b03 * sz0 + b13 * sz1 + b23 * sz2; if (z3 < 0f || z3 > 1f || z3 >= depth[p3]) m3 = false; }
+        if (!(m0 | m1 | m2 | m3)) return unfilled;
+
+        if (alphaCut) {
+            int albedoTex = scene.matAlbedoTex[matIdx];
+            if (albedoTex < 0) {
+                if (scene.matBaseA[matIdx] < 0.5f) return unfilled;
+            } else {
+                float iw0 = tf[fb + TF_IW0], iw1 = tf[fb + TF_IW1], iw2 = tf[fb + TF_IW2];
+                float u0 = tf[fb + TF_U0], u1 = tf[fb + TF_U1], u2 = tf[fb + TF_U2];
+                float v0 = tf[fb + TF_V0], v1 = tf[fb + TF_V1], v2 = tf[fb + TF_V2];
+                float pw0 = 1.0f / (b00 * iw0 + b10 * iw1 + b20 * iw2);
+                float pw1 = 1.0f / (b01 * iw0 + b11 * iw1 + b21 * iw2);
+                float pw2 = 1.0f / (b02 * iw0 + b12 * iw1 + b22 * iw2);
+                float pw3 = 1.0f / (b03 * iw0 + b13 * iw1 + b23 * iw2);
+                float qu0 = (b00 * u0 + b10 * u1 + b20 * u2) * pw0, qv0 = (b00 * v0 + b10 * v1 + b20 * v2) * pw0;
+                float qu1 = (b01 * u0 + b11 * u1 + b21 * u2) * pw1, qv1 = (b01 * v0 + b11 * v1 + b21 * v2) * pw1;
+                float qu2 = (b02 * u0 + b12 * u1 + b22 * u2) * pw2, qv2 = (b02 * v0 + b12 * v1 + b22 * v2) * pw2;
+                float qu3 = (b03 * u0 + b13 * u1 + b23 * u2) * pw3, qv3 = (b03 * v0 + b13 * v1 + b23 * v2) * pw3;
+                float aFw = scene.texWidth[albedoTex], aFh = scene.texHeight[albedoTex];
+                int aMipCount = scene.texMipCount[albedoTex], aMaxMip = aMipCount - 1;
+                int apMip = 0, apTaps = 1;
+                float apInvTaps = 1.0f, apStepU = 0f, apStepV = 0f, apStartU = 0f, apStartV = 0f;
+                if (enableAniso && aMipCount > 1) {
+                    float duDx = qu1 - qu0, dvDx = qv1 - qv0, duDy = qu2 - qu0, dvDy = qv2 - qv0;
+                    float dux = duDx * aFw, dvx = dvDx * aFh, duy = duDy * aFw, dvy = dvDy * aFh;
+                    float lenXSq = dux * dux + dvx * dvx, lenYSq = duy * duy + dvy * dvy;
+                    float majorLenSq, minorLenSq, majDu, majDv;
+                    if (lenXSq >= lenYSq) { majorLenSq = lenXSq; minorLenSq = lenYSq; majDu = duDx; majDv = dvDx; }
+                    else { majorLenSq = lenYSq; minorLenSq = lenXSq; majDu = duDy; majDv = dvDy; }
+                    float majorLen = majorLenSq * MathSimd.fastRsqrt(MathSimd.maxF(majorLenSq, 1e-6f));
+                    float minorLenSqC = MathSimd.maxF(minorLenSq, 1e-6f);
+                    float minorLen = minorLenSqC * MathSimd.fastRsqrt(minorLenSqC);
+                    float ratio = MathSimd.minF(majorLen / minorLen, 8.0f);
+                    apTaps = MathSimd.clampI((int) (ratio + 0.9999f), 1, 8);
+                    apInvTaps = 1.0f / apTaps;
+                    float effMinor = MathSimd.maxF(majorLen * apInvTaps, minorLen);
+                    apMip = MathSimd.clampI((int) MathSimd.maxF(0.0f, MathSimd.fastLog2(MathSimd.maxF(effMinor, 1.0f))), 0, aMaxMip);
+                    apStepU = majDu * apInvTaps; apStepV = majDv * apInvTaps;
+                    apStartU = -majDu * 0.5f + apStepU * 0.5f; apStartV = -majDv * 0.5f + apStepV * 0.5f;
+                }
+                int aSlot = albedoTex * Scene.MAX_MIPS + apMip;
+                int[] aPx = scene.texMipPixels[aSlot];
+                int aMw = scene.mipW[aSlot], aMh = scene.mipH[aSlot];
+                int aWMask = scene.mipWMask[aSlot], aHMask = scene.mipHMask[aSlot], aWShift = scene.mipWShift[aSlot];
+                float baseA = scene.matBaseA[matIdx];
+                if (m0 && sampleAnisoPow2(aPx, aMw, aMh, aWMask, aHMask, aWShift, qu0, qv0, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, tmpRgb) * baseA < 0.5f) m0 = false;
+                if (m1 && sampleAnisoPow2(aPx, aMw, aMh, aWMask, aHMask, aWShift, qu1, qv1, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, tmpRgb) * baseA < 0.5f) m1 = false;
+                if (m2 && sampleAnisoPow2(aPx, aMw, aMh, aWMask, aHMask, aWShift, qu2, qv2, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, tmpRgb) * baseA < 0.5f) m2 = false;
+                if (m3 && sampleAnisoPow2(aPx, aMw, aMh, aWMask, aHMask, aWShift, qu3, qv3, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, tmpRgb) * baseA < 0.5f) m3 = false;
+            }
+        }
+
+        if (m0) { if (unfilled != 0 && depth[p0] == 1.0f) unfilled--; depth[p0] = z0; vis[p0] = visId; }
+        if (m1) { if (unfilled != 0 && depth[p1] == 1.0f) unfilled--; depth[p1] = z1; vis[p1] = visId; }
+        if (m2) { if (unfilled != 0 && depth[p2] == 1.0f) unfilled--; depth[p2] = z2; vis[p2] = visId; }
+        if (m3) { if (unfilled != 0 && depth[p3] == 1.0f) unfilled--; depth[p3] = z3; vis[p3] = visId; }
+        return unfilled;
+    }
+
+    private int visWriteTri(
+        Scene scene, WorkerScratch ws, int visId, int matIdx, boolean alphaCut,
+        int tMinX, int tMaxX, int tMinY, int tMaxY, int unfilled
+    ) {
+        float[] tf = triF;
+        int[] ti = triI;
+        int fb = visId * TF_STRIDE_ALIGNED;
+        int ib = visId * TI_STRIDE;
+        int x0 = MathSimd.maxI(ti[ib + TI_MINX], tMinX) & ~1;
+        int x1 = MathSimd.minI(ti[ib + TI_MAXX], tMaxX);
+        int y0 = MathSimd.maxI(ti[ib + TI_MINY], tMinY) & ~1;
+        int y1 = MathSimd.minI(ti[ib + TI_MAXY], tMaxY);
+        if (x0 > x1 || y0 > y1) return unfilled;
+
+        float sx0 = tf[fb + TF_SX0], sy0 = tf[fb + TF_SY0];
+        float sx1 = tf[fb + TF_SX1], sy1 = tf[fb + TF_SY1];
+        float sx2 = tf[fb + TF_SX2], sy2 = tf[fb + TF_SY2];
+        float invArea = tf[fb + TF_INV_AREA];
+        float step0X = (sy1 - sy2) * invArea, step0Y = (sx2 - sx1) * invArea;
+        float step1X = (sy2 - sy0) * invArea, step1Y = (sx0 - sx2) * invArea;
+        float step0XY = step0X + step0Y, step1XY = step1X + step1Y;
+        float startPx = x0 + 0.5f, startPy = y0 + 0.5f;
+        float rowB0 = edgeFn(sx1, sy1, sx2, sy2, startPx, startPy) * invArea;
+        float rowB1 = edgeFn(sx2, sy2, sx0, sy0, startPx, startPy) * invArea;
+        float[] depth = ws.tileD;
+        int[] vis = ws.tileVis;
+        boolean enableAniso = curEnableAniso;
+        float[] tmpRgb = ws.tmpRgb;
+
+        if ((x1 - x0) >= 7 && (y1 - y0) >= 7) {
+            float blockRowB0 = rowB0, blockRowB1 = rowB1;
+            for (int by = y0; by <= y1; by += 8) {
+                int byEnd = MathSimd.minI(by + 7, y1);
+                float dy = byEnd - by;
+                float blkB0 = blockRowB0, blkB1 = blockRowB1;
+                for (int bx = x0; bx <= x1; bx += 8) {
+                    int bxEnd = MathSimd.minI(bx + 7, x1);
+                    float dx = bxEnd - bx;
+                    float c00_0 = blkB0, c00_1 = blkB1, c00_2 = 1.0f - c00_0 - c00_1;
+                    float c10_0 = blkB0 + step0X * dx, c10_1 = blkB1 + step1X * dx, c10_2 = 1.0f - c10_0 - c10_1;
+                    float c01_0 = blkB0 + step0Y * dy, c01_1 = blkB1 + step1Y * dy, c01_2 = 1.0f - c01_0 - c01_1;
+                    float c11_0 = c10_0 + step0Y * dy, c11_1 = c10_1 + step1Y * dy, c11_2 = 1.0f - c11_0 - c11_1;
+                    if ((c00_0 < 0f && c10_0 < 0f && c01_0 < 0f && c11_0 < 0f) ||
+                        (c00_1 < 0f && c10_1 < 0f && c01_1 < 0f && c11_1 < 0f) ||
+                        (c00_2 < 0f && c10_2 < 0f && c01_2 < 0f && c11_2 < 0f)) {
+                        blkB0 += step0X * 8f; blkB1 += step1X * 8f; continue;
+                    }
+                    boolean trivialIn =
+                        (c00_0 >= 0f && c10_0 >= 0f && c01_0 >= 0f && c11_0 >= 0f) &&
+                        (c00_1 >= 0f && c10_1 >= 0f && c01_1 >= 0f && c11_1 >= 0f) &&
+                        (c00_2 >= 0f && c10_2 >= 0f && c01_2 >= 0f && c11_2 >= 0f);
+                    float rb0 = blkB0, rb1 = blkB1;
+                    for (int qy = by; qy <= byEnd; qy += 2) {
+                        boolean y1Ok = (qy + 1 <= byEnd);
+                        int row0 = (qy - tMinY) << 5, row1 = row0 + TILE_SIZE;
+                        float b0Cur = rb0, b1Cur = rb1;
+                        for (int qx = bx; qx <= bxEnd; qx += 2) {
+                            boolean x1Ok = (qx + 1 <= bxEnd);
+                            float b00 = b0Cur, b10 = b1Cur, b20 = 1.0f - b00 - b10;
+                            float b01 = b0Cur + step0X, b11 = b1Cur + step1X, b21 = 1.0f - b01 - b11;
+                            float b02 = b0Cur + step0Y, b12 = b1Cur + step1Y, b22 = 1.0f - b02 - b12;
+                            float b03 = b0Cur + step0XY, b13 = b1Cur + step1XY, b23 = 1.0f - b03 - b13;
+                            boolean m0, m1, m2, m3;
+                            if (trivialIn) {
+                                m0 = true; m1 = x1Ok; m2 = y1Ok; m3 = x1Ok && y1Ok;
+                            } else {
+                                m0 = (b00 >= 0f && b10 >= 0f && b20 >= 0f);
+                                m1 = x1Ok && (b01 >= 0f && b11 >= 0f && b21 >= 0f);
+                                m2 = y1Ok && (b02 >= 0f && b12 >= 0f && b22 >= 0f);
+                                m3 = x1Ok && y1Ok && (b03 >= 0f && b13 >= 0f && b23 >= 0f);
+                            }
+                            if (m0 | m1 | m2 | m3) {
+                                unfilled = visWriteQuad(scene, tf, fb, visId, matIdx, alphaCut, depth, vis, row0, row1, qx, tMinX, b00, b10, b20, b01, b11, b21, b02, b12, b22, b03, b13, b23, m0, m1, m2, m3, enableAniso, tmpRgb, unfilled);
+                            }
+                            b0Cur += step0X * 2f; b1Cur += step1X * 2f;
+                        }
+                        rb0 += step0Y * 2f; rb1 += step1Y * 2f;
+                    }
+                    blkB0 += step0X * 8f; blkB1 += step1X * 8f;
+                }
+                blockRowB0 += step0Y * 8f; blockRowB1 += step1Y * 8f;
+            }
+            return unfilled;
+        }
+
+        for (int qy = y0; qy <= y1; qy += 2) {
+            boolean y1Ok = (qy + 1 <= y1);
+            int row0 = (qy - tMinY) << 5, row1 = row0 + TILE_SIZE;
+            float b0Cur = rowB0, b1Cur = rowB1;
+            for (int qx = x0; qx <= x1; qx += 2) {
+                boolean x1Ok = (qx + 1 <= x1);
+                float b00 = b0Cur, b10 = b1Cur, b20 = 1.0f - b00 - b10;
+                float b01 = b0Cur + step0X, b11 = b1Cur + step1X, b21 = 1.0f - b01 - b11;
+                float b02 = b0Cur + step0Y, b12 = b1Cur + step1Y, b22 = 1.0f - b02 - b12;
+                float b03 = b0Cur + step0XY, b13 = b1Cur + step1XY, b23 = 1.0f - b03 - b13;
+                boolean m0 = (b00 >= 0f && b10 >= 0f && b20 >= 0f);
+                boolean m1 = x1Ok && (b01 >= 0f && b11 >= 0f && b21 >= 0f);
+                boolean m2 = y1Ok && (b02 >= 0f && b12 >= 0f && b22 >= 0f);
+                boolean m3 = x1Ok && y1Ok && (b03 >= 0f && b13 >= 0f && b23 >= 0f);
+                if (m0 | m1 | m2 | m3) {
+                    unfilled = visWriteQuad(scene, tf, fb, visId, matIdx, alphaCut, depth, vis, row0, row1, qx, tMinX, b00, b10, b20, b01, b11, b21, b02, b12, b22, b03, b13, b23, m0, m1, m2, m3, enableAniso, tmpRgb, unfilled);
+                }
+                b0Cur += step0X * 2f; b1Cur += step1X * 2f;
+            }
+            rowB0 += step0Y * 2f; rowB1 += step1Y * 2f;
+        }
+        return unfilled;
+    }
+
+    private void shadeVisQuad(
+        Scene scene, WorkerScratch ws, int visId, int qx, int qy,
+        int p0, int p1, int p2, int p3,
+        boolean m0, boolean m1, boolean m2, boolean m3,
+        boolean enableNormal, boolean enableAniso
+    ) {
+        float[] tf = triF;
+        int fb = visId * TF_STRIDE_ALIGNED;
+        int matIdx = triI[visId * TI_STRIDE + TI_MAT];
+        boolean hasAlbedo = scene.matAlbedoTex[matIdx] >= 0;
+        boolean hasNormal = enableNormal && scene.matNormalTex[matIdx] >= 0;
+        boolean hasEmiss = scene.matEmissiveTex[matIdx] >= 0;
+
+        float sx0 = tf[fb + TF_SX0], sy0 = tf[fb + TF_SY0];
+        float sx1 = tf[fb + TF_SX1], sy1 = tf[fb + TF_SY1];
+        float sx2 = tf[fb + TF_SX2], sy2 = tf[fb + TF_SY2];
+        float invArea = tf[fb + TF_INV_AREA];
+        float step0X = (sy1 - sy2) * invArea, step0Y = (sx2 - sx1) * invArea;
+        float step1X = (sy2 - sy0) * invArea, step1Y = (sx0 - sx2) * invArea;
+        float px0 = qx + 0.5f, py0 = qy + 0.5f;
+        float b00 = edgeFn(sx1, sy1, sx2, sy2, px0, py0) * invArea;
+        float b10 = edgeFn(sx2, sy2, sx0, sy0, px0, py0) * invArea;
+        float b20 = 1.0f - b00 - b10;
+        float b01 = b00 + step0X, b11 = b10 + step1X, b21 = 1.0f - b01 - b11;
+        float b02 = b00 + step0Y, b12 = b10 + step1Y, b22 = 1.0f - b02 - b12;
+        float b03 = b01 + step0Y, b13 = b11 + step1Y, b23 = 1.0f - b03 - b13;
+
+        float iw0 = tf[fb + TF_IW0], iw1 = tf[fb + TF_IW1], iw2 = tf[fb + TF_IW2];
+        float u0 = tf[fb + TF_U0], u1 = tf[fb + TF_U1], u2 = tf[fb + TF_U2];
+        float v0 = tf[fb + TF_V0], v1 = tf[fb + TF_V1], v2 = tf[fb + TF_V2];
+        float pw0 = 1.0f / (b00 * iw0 + b10 * iw1 + b20 * iw2);
+        float pw1 = 1.0f / (b01 * iw0 + b11 * iw1 + b21 * iw2);
+        float pw2 = 1.0f / (b02 * iw0 + b12 * iw1 + b22 * iw2);
+        float pw3 = 1.0f / (b03 * iw0 + b13 * iw1 + b23 * iw2);
+        float qu0 = (b00 * u0 + b10 * u1 + b20 * u2) * pw0, qv0 = (b00 * v0 + b10 * v1 + b20 * v2) * pw0;
+        float qu1 = (b01 * u0 + b11 * u1 + b21 * u2) * pw1, qv1 = (b01 * v0 + b11 * v1 + b21 * v2) * pw1;
+        float qu2 = (b02 * u0 + b12 * u1 + b22 * u2) * pw2, qv2 = (b02 * v0 + b12 * v1 + b22 * v2) * pw2;
+        float qu3 = (b03 * u0 + b13 * u1 + b23 * u2) * pw3, qv3 = (b03 * v0 + b13 * v1 + b23 * v2) * pw3;
+
+        int albedoTex = scene.matAlbedoTex[matIdx];
+        int normalTex = scene.matNormalTex[matIdx];
+        int emissTex = scene.matEmissiveTex[matIdx];
+        float baseR = scene.matBaseR[matIdx], baseG = scene.matBaseG[matIdx], baseB = scene.matBaseB[matIdx], baseA = scene.matBaseA[matIdx];
+
+        int apMip = 0, apTaps = 1, normMip = 0;
+        float apInvTaps = 1.0f, apStepU = 0f, apStepV = 0f, apStartU = 0f, apStartV = 0f;
+        if (hasAlbedo && enableAniso && scene.texMipCount[albedoTex] > 1) {
+            float aFw = scene.texWidth[albedoTex], aFh = scene.texHeight[albedoTex];
+            int aMaxMip = scene.texMipCount[albedoTex] - 1;
+            float duDx = qu1 - qu0, dvDx = qv1 - qv0, duDy = qu2 - qu0, dvDy = qv2 - qv0;
+            float dux = duDx * aFw, dvx = dvDx * aFh, duy = duDy * aFw, dvy = dvDy * aFh;
+            float lenXSq = dux * dux + dvx * dvx, lenYSq = duy * duy + dvy * dvy;
+            float majorLenSq, minorLenSq, majDu, majDv;
+            if (lenXSq >= lenYSq) { majorLenSq = lenXSq; minorLenSq = lenYSq; majDu = duDx; majDv = dvDx; }
+            else { majorLenSq = lenYSq; minorLenSq = lenXSq; majDu = duDy; majDv = dvDy; }
+            float majorLen = majorLenSq * MathSimd.fastRsqrt(MathSimd.maxF(majorLenSq, 1e-6f));
+            float minorLenSqC = MathSimd.maxF(minorLenSq, 1e-6f);
+            float minorLen = minorLenSqC * MathSimd.fastRsqrt(minorLenSqC);
+            apTaps = MathSimd.clampI((int) (MathSimd.minF(majorLen / minorLen, 8.0f) + 0.9999f), 1, 8);
+            apInvTaps = 1.0f / apTaps;
+            float effMinor = MathSimd.maxF(majorLen * apInvTaps, minorLen);
+            apMip = MathSimd.clampI((int) MathSimd.maxF(0.0f, MathSimd.fastLog2(MathSimd.maxF(effMinor, 1.0f))), 0, aMaxMip);
+            apStepU = majDu * apInvTaps; apStepV = majDv * apInvTaps;
+            apStartU = -majDu * 0.5f + apStepU * 0.5f; apStartV = -majDv * 0.5f + apStepV * 0.5f;
+            if (hasNormal) normMip = Math.min(apMip, scene.texMipCount[normalTex] - 1);
+        }
+
+        int aSlot = hasAlbedo ? (albedoTex * Scene.MAX_MIPS + apMip) : 0;
+        int[] aPx = hasAlbedo ? scene.texMipPixels[aSlot] : null;
+        int aMw = hasAlbedo ? scene.mipW[aSlot] : 0, aMh = hasAlbedo ? scene.mipH[aSlot] : 0;
+        int aWMask = hasAlbedo ? scene.mipWMask[aSlot] : 0, aHMask = hasAlbedo ? scene.mipHMask[aSlot] : 0, aWShift = hasAlbedo ? scene.mipWShift[aSlot] : 0;
+        boolean aPow2 = aWMask != 0 && aHMask != 0;
+
+        int nSlot = hasNormal ? (normalTex * Scene.MAX_MIPS + normMip) : 0;
+        int[] nPx = hasNormal ? scene.texMipPixels[nSlot] : null;
+        int nMw = hasNormal ? scene.mipW[nSlot] : 0, nMh = hasNormal ? scene.mipH[nSlot] : 0;
+        int nWMask = hasNormal ? scene.mipWMask[nSlot] : 0, nHMask = hasNormal ? scene.mipHMask[nSlot] : 0, nWShift = hasNormal ? scene.mipWShift[nSlot] : 0;
+
+        float[] cr = ws.tileR, cg = ws.tileG, cb = ws.tileB, td = ws.tileD, tmpRgb = ws.tmpRgb;
+        if (hasAlbedo && hasNormal && !hasEmiss && aPow2) {
+            float[] qlr = ws.qlr, qlg = ws.qlg, qlb = ws.qlb, qtnx = ws.qtnx, qtny = ws.qtny, qtnz = ws.qtnz;
+            float[] qb0 = ws.qb0, qb1 = ws.qb1, qb2 = ws.qb2, qpw = ws.qpw;
+            qb0[0] = b00; qb0[1] = b01; qb0[2] = b02; qb0[3] = b03;
+            qb1[0] = b10; qb1[1] = b11; qb1[2] = b12; qb1[3] = b13;
+            qb2[0] = b20; qb2[1] = b21; qb2[2] = b22; qb2[3] = b23;
+            qpw[0] = pw0; qpw[1] = pw1; qpw[2] = pw2; qpw[3] = pw3;
+            if (m0) { sampleAnisoPow2(aPx, aMw, aMh, aWMask, aHMask, aWShift, qu0, qv0, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, tmpRgb); float r = tmpRgb[0]*baseR, g = tmpRgb[1]*baseG, b = tmpRgb[2]*baseB; qlr[0]=r*r; qlg[0]=g*g; qlb[0]=b*b; sampleBilinearPow2(nPx, nMw, nMh, nWMask, nHMask, nWShift, qu0, qv0, tmpRgb); qtnx[0]=tmpRgb[0]*2f-1f; qtny[0]=tmpRgb[1]*2f-1f; qtnz[0]=tmpRgb[2]*2f-1f; } else { qlr[0]=qlg[0]=qlb[0]=qtnx[0]=qtny[0]=0f; qtnz[0]=1f; }
+            if (m1) { sampleAnisoPow2(aPx, aMw, aMh, aWMask, aHMask, aWShift, qu1, qv1, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, tmpRgb); float r = tmpRgb[0]*baseR, g = tmpRgb[1]*baseG, b = tmpRgb[2]*baseB; qlr[1]=r*r; qlg[1]=g*g; qlb[1]=b*b; sampleBilinearPow2(nPx, nMw, nMh, nWMask, nHMask, nWShift, qu1, qv1, tmpRgb); qtnx[1]=tmpRgb[0]*2f-1f; qtny[1]=tmpRgb[1]*2f-1f; qtnz[1]=tmpRgb[2]*2f-1f; } else { qlr[1]=qlg[1]=qlb[1]=qtnx[1]=qtny[1]=0f; qtnz[1]=1f; }
+            if (m2) { sampleAnisoPow2(aPx, aMw, aMh, aWMask, aHMask, aWShift, qu2, qv2, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, tmpRgb); float r = tmpRgb[0]*baseR, g = tmpRgb[1]*baseG, b = tmpRgb[2]*baseB; qlr[2]=r*r; qlg[2]=g*g; qlb[2]=b*b; sampleBilinearPow2(nPx, nMw, nMh, nWMask, nHMask, nWShift, qu2, qv2, tmpRgb); qtnx[2]=tmpRgb[0]*2f-1f; qtny[2]=tmpRgb[1]*2f-1f; qtnz[2]=tmpRgb[2]*2f-1f; } else { qlr[2]=qlg[2]=qlb[2]=qtnx[2]=qtny[2]=0f; qtnz[2]=1f; }
+            if (m3) { sampleAnisoPow2(aPx, aMw, aMh, aWMask, aHMask, aWShift, qu3, qv3, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, tmpRgb); float r = tmpRgb[0]*baseR, g = tmpRgb[1]*baseG, b = tmpRgb[2]*baseB; qlr[3]=r*r; qlg[3]=g*g; qlb[3]=b*b; sampleBilinearPow2(nPx, nMw, nMh, nWMask, nHMask, nWShift, qu3, qv3, tmpRgb); qtnx[3]=tmpRgb[0]*2f-1f; qtny[3]=tmpRgb[1]*2f-1f; qtnz[3]=tmpRgb[2]*2f-1f; } else { qlr[3]=qlg[3]=qlb[3]=qtnx[3]=qtny[3]=0f; qtnz[3]=1f; }
+            shadeQuad4_AN(ws, fb, tf, curLightCount, curCamX, curCamY, curCamZ);
+            if (m0) { cr[p0]=ws.qor[0]; cg[p0]=ws.qog[0]; cb[p0]=ws.qob[0]; }
+            if (m1) { cr[p1]=ws.qor[1]; cg[p1]=ws.qog[1]; cb[p1]=ws.qob[1]; }
+            if (m2) { cr[p2]=ws.qor[2]; cg[p2]=ws.qog[2]; cb[p2]=ws.qob[2]; }
+            if (m3) { cr[p3]=ws.qor[3]; cg[p3]=ws.qog[3]; cb[p3]=ws.qob[3]; }
+        } else {
+            if (m0) shadeQuadPixel(p0, 0f, b00, b10, b20, pw0, qu0, qv0, fb, hasAlbedo, hasNormal, false, hasEmiss, baseR, baseG, baseB, baseA, aPx, aMw, aMh, aWMask, aHMask, aWShift, aPow2, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, nPx, nMw, nMh, nWMask, nHMask, nWShift, emissTex, scene, tf, td, cr, cg, cb, tmpRgb);
+            if (m1) shadeQuadPixel(p1, 0f, b01, b11, b21, pw1, qu1, qv1, fb, hasAlbedo, hasNormal, false, hasEmiss, baseR, baseG, baseB, baseA, aPx, aMw, aMh, aWMask, aHMask, aWShift, aPow2, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, nPx, nMw, nMh, nWMask, nHMask, nWShift, emissTex, scene, tf, td, cr, cg, cb, tmpRgb);
+            if (m2) shadeQuadPixel(p2, 0f, b02, b12, b22, pw2, qu2, qv2, fb, hasAlbedo, hasNormal, false, hasEmiss, baseR, baseG, baseB, baseA, aPx, aMw, aMh, aWMask, aHMask, aWShift, aPow2, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, nPx, nMw, nMh, nWMask, nHMask, nWShift, emissTex, scene, tf, td, cr, cg, cb, tmpRgb);
+            if (m3) shadeQuadPixel(p3, 0f, b03, b13, b23, pw3, qu3, qv3, fb, hasAlbedo, hasNormal, false, hasEmiss, baseR, baseG, baseB, baseA, aPx, aMw, aMh, aWMask, aHMask, aWShift, aPow2, apTaps, apInvTaps, apStartU, apStartV, apStepU, apStepV, nPx, nMw, nMh, nWMask, nHMask, nWShift, emissTex, scene, tf, td, cr, cg, cb, tmpRgb);
+        }
+    }
+
     private void rasterizeTileJob(int tileIdx, int workerId) {
         Scene scene = curScene;
         WorkerScratch ws = workerScratch[workerId];
@@ -1295,8 +1596,8 @@ public final class RendererSafe {
         int tileW = tMaxX - tMinX + 1;
         int tileH = tMaxY - tMinY + 1;
 
-        // Fused L1d tile clear (exact 16 KB resident in WorkerScratch)
         float[] td = ws.tileD, tr = ws.tileR, tg = ws.tileG, tb = ws.tileB;
+        int[] tVis = ws.tileVis;
         float invH = height > 1 ? 1.0f / (height - 1) : 0.0f;
         for (int ly = 0; ly < tileH; ly++) {
             float t = (tMinY + ly) * invH;
@@ -1304,24 +1605,26 @@ public final class RendererSafe {
             FloatVector vSg = FloatVector.broadcast(F256, MathSimd.lerp(0.09f, 0.26f, t));
             FloatVector vSb = FloatVector.broadcast(F256, MathSimd.lerp(0.16f, 0.34f, t));
             int off = ly << 5;
-            V256_ONE.intoArray(td, off);      V256_ONE.intoArray(td, off + 8);  V256_ONE.intoArray(td, off + 16); V256_ONE.intoArray(td, off + 24);
-            vSr.intoArray(tr, off);           vSr.intoArray(tr, off + 8);       vSr.intoArray(tr, off + 16);      vSr.intoArray(tr, off + 24);
-            vSg.intoArray(tg, off);           vSg.intoArray(tg, off + 8);       vSg.intoArray(tg, off + 16);      vSg.intoArray(tg, off + 24);
-            vSb.intoArray(tb, off);           vSb.intoArray(tb, off + 8);       vSb.intoArray(tb, off + 16);      vSb.intoArray(tb, off + 24);
+            V256_ONE.intoArray(td, off); V256_ONE.intoArray(td, off + 8); V256_ONE.intoArray(td, off + 16); V256_ONE.intoArray(td, off + 24);
+            vSr.intoArray(tr, off);      vSr.intoArray(tr, off + 8);      vSr.intoArray(tr, off + 16);      vSr.intoArray(tr, off + 24);
+            vSg.intoArray(tg, off);      vSg.intoArray(tg, off + 8);      vSg.intoArray(tg, off + 16);      vSg.intoArray(tg, off + 24);
+            vSb.intoArray(tb, off);      vSb.intoArray(tb, off + 8);      vSb.intoArray(tb, off + 16);      vSb.intoArray(tb, off + 24);
+            java.util.Arrays.fill(tVis, off, off + TILE_SIZE, VIS_EMPTY);
         }
 
         boolean enableNormal = curEnableNormal;
         boolean enableAlpha = curEnableAlpha;
-        int[] tiArr = triI;
-        int[] bHead = binHead;
-        int[] nCount = nodeCountArr;
-        int[] nNext = nodeNext;
-        int[] nIdxArr = nodeIndices;
+        boolean enableAniso = curEnableAniso;
+        float[] tf = triF;
+        int[] tiArr = triI, bHead = binHead, nCount = nodeCountArr, nNext = nodeNext, nIdxArr = nodeIndices;
+
+        int unfilled = tileW * tileH;
+        float tileMaxZ = 1.0f;
+        int trisSinceHiZ = 0;
 
         for (int ci = 0; ci < totalChunks; ci++) {
             int nodeIdx = bHead[ci * tileCount + tileIdx];
             if (nodeIdx < 0) continue;
-
             int triBase = ci * triPerChunkCap;
             int nodeBase = ci * nodePerChunkCap;
 
@@ -1331,14 +1634,46 @@ public final class RendererSafe {
                 int idxBase = absNode << 6;
                 for (int i = 0; i < count; i++) {
                     int sIdx = triBase + nIdxArr[idxBase + i];
+                    if (tileMaxZ < 1.0f) {
+                        int fb = sIdx * TF_STRIDE_ALIGNED;
+                        float minZ = MathSimd.minF(tf[fb + TF_SZ0], MathSimd.minF(tf[fb + TF_SZ1], tf[fb + TF_SZ2]));
+                        if (minZ >= tileMaxZ) continue;
+                    }
                     int matIdx = tiArr[sIdx * TI_STRIDE + TI_MAT];
-                    boolean hasAlbedo = scene.matAlbedoTex[matIdx] >= 0;
-                    boolean hasNormal = enableNormal && scene.matNormalTex[matIdx] >= 0;
                     boolean alphaCut = enableAlpha && (scene.matFlags[matIdx] & Protocol.MAT_ALPHA_CUTOUT) != 0;
-                    boolean hasEmiss = scene.matEmissiveTex[matIdx] >= 0;
-                    rasterizeTri(scene, ws, sIdx, matIdx, hasAlbedo, hasNormal, alphaCut, hasEmiss, tMinX, tMaxX, tMinY, tMaxY);
+                    unfilled = visWriteTri(scene, ws, sIdx, matIdx, alphaCut, tMinX, tMaxX, tMinY, tMaxY, unfilled);
+                    if (unfilled == 0 && (tileMaxZ >= 1.0f || ++trisSinceHiZ >= 64)) {
+                        tileMaxZ = computeTileMaxZ(td, tileW, tileH);
+                        trisSinceHiZ = 0;
+                    }
                 }
                 nodeIdx = nNext[absNode];
+            }
+        }
+
+        // Phase B: Exact 1.0x Single Shade Pass into L1d tileR/G/B
+        for (int ly = 0; ly < tileH; ly += 2) {
+            boolean y1Ok = (ly + 1 < tileH);
+            int qy = tMinY + ly;
+            int row0 = ly << 5, row1 = row0 + TILE_SIZE;
+            for (int lx = 0; lx < tileW; lx += 2) {
+                boolean x1Ok = (lx + 1 < tileW);
+                int qx = tMinX + lx;
+                int p0 = row0 + lx, p1 = p0 + 1, p2 = row1 + lx, p3 = p2 + 1;
+                int id0 = tVis[p0];
+                int id1 = x1Ok ? tVis[p1] : VIS_EMPTY;
+                int id2 = y1Ok ? tVis[p2] : VIS_EMPTY;
+                int id3 = (x1Ok && y1Ok) ? tVis[p3] : VIS_EMPTY;
+                if ((id0 & id1 & id2 & id3) == VIS_EMPTY) continue;
+                if (id0 != VIS_EMPTY && (!x1Ok || id1 == id0) && (!y1Ok || id2 == id0) && (!(x1Ok && y1Ok) || id3 == id0)) {
+                    shadeVisQuad(scene, ws, id0, qx, qy, p0, p1, p2, p3, true, x1Ok, y1Ok, x1Ok && y1Ok, enableNormal, enableAniso);
+                    continue;
+                }
+                boolean d0 = (id0 == VIS_EMPTY), d1 = (!x1Ok || id1 == VIS_EMPTY), d2 = (!y1Ok || id2 == VIS_EMPTY), d3 = (!(x1Ok && y1Ok) || id3 == VIS_EMPTY);
+                if (!d0) { int tid = id0; boolean m1 = !d1 && id1 == tid, m2 = !d2 && id2 == tid, m3 = !d3 && id3 == tid; shadeVisQuad(scene, ws, tid, qx, qy, p0, p1, p2, p3, true, m1, m2, m3, enableNormal, enableAniso); d0 = true; if (m1) d1 = true; if (m2) d2 = true; if (m3) d3 = true; }
+                if (!d1) { int tid = id1; boolean m2 = !d2 && id2 == tid, m3 = !d3 && id3 == tid; shadeVisQuad(scene, ws, tid, qx, qy, p0, p1, p2, p3, false, true, m2, m3, enableNormal, enableAniso); d1 = true; if (m2) d2 = true; if (m3) d3 = true; }
+                if (!d2) { int tid = id2; boolean m3 = !d3 && id3 == tid; shadeVisQuad(scene, ws, tid, qx, qy, p0, p1, p2, p3, false, false, true, m3, enableNormal, enableAniso); d2 = true; if (m3) d3 = true; }
+                if (!d3) { shadeVisQuad(scene, ws, id3, qx, qy, p0, p1, p2, p3, false, false, false, true, enableNormal, enableAniso); }
             }
         }
 

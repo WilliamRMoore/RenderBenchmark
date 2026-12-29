@@ -30,6 +30,14 @@ func (r *Renderer) rasterizeTriImpl(
 	r.rasterizeTriGeneral(tri, mat, hasAlbedo, hasNormal, alphaCut, hasEmiss, x0, y0, x1, y1, rowB0, rowB1, step0X, step0Y, step1X, step1Y, useAniso)
 }
 
+func (r *Renderer) shadeVisQuadImpl(
+	tri *ScreenTri, mat *Material, sc *Scene,
+	qx, qy int32, mask uint32,
+	useAniso, useNorm bool,
+) {
+	r.shadeVisQuadGo(tri, mat, sc, qx, qy, mask, useAniso, useNorm)
+}
+
 func (r *Renderer) fxaaBandImpl(bandIdx uint32) {
 	r.fxaaBandScalar(bandIdx)
 }

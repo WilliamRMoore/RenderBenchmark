@@ -468,6 +468,228 @@ func (r *Renderer) rasterizeTriImpl(
 	}
 }
 
+func (r *Renderer) shadeVisQuadImpl(
+	tri *ScreenTri, mat *Material, sc *Scene,
+	qx, qy int32, mask uint32,
+	useAniso, useNorm bool,
+) {
+	sx0, sy0 := tri.SX[0], tri.SY[0]
+	sx1, sy1 := tri.SX[1], tri.SY[1]
+	sx2, sy2 := tri.SX[2], tri.SY[2]
+	invArea := tri.InvArea
+	step0X := (sy1 - sy2) * invArea
+	step0Y := (sx2 - sx1) * invArea
+	step1X := (sy2 - sy0) * invArea
+	step1Y := (sx0 - sx2) * invArea
+	px0 := float32(qx) + 0.5
+	py0 := float32(qy) + 0.5
+	b00 := edgeFn(sx1, sy1, sx2, sy2, px0, py0) * invArea
+	b10 := edgeFn(sx2, sy2, sx0, sy0, px0, py0) * invArea
+
+	off0 := [4]float32{0, step0X, step0Y, step0X + step0Y}
+	off1 := [4]float32{0, step1X, step1Y, step1X + step1Y}
+	vZero := archsimd.BroadcastFloat32x4(0.0)
+	vOne := archsimd.BroadcastFloat32x4(1.0)
+	vEpsW := archsimd.BroadcastFloat32x4(1e-8)
+	vEpsN := archsimd.BroadcastFloat32x4(1e-12)
+	vb0 := archsimd.BroadcastFloat32x4(b00).Add(archsimd.LoadFloat32x4Array(&off0))
+	vb1 := archsimd.BroadcastFloat32x4(b10).Add(archsimd.LoadFloat32x4Array(&off1))
+	vb2 := vOne.Sub(vb0).Sub(vb1)
+
+	viw := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.InvW[0]),
+		vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.InvW[1]),
+			vb2.Mul(archsimd.BroadcastFloat32x4(tri.InvW[2]))))
+	vw := vOne.Div(viw.Max(vEpsW)).IfElse(viw.Greater(vEpsW), vZero)
+
+	hasAlbedo := mat.AlbedoTex >= 0
+	hasNormal := useNorm && mat.NormalTex >= 0
+	hasEmiss := mat.EmissiveTex >= 0
+
+	var quArr, qvArr [4]float32
+	var ap AnisoParams
+	if hasAlbedo || hasNormal || hasEmiss {
+		vu := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.Uow[0]),
+			vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.Uow[1]),
+				vb2.Mul(archsimd.BroadcastFloat32x4(tri.Uow[2])))).Mul(vw)
+		vv := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.Vow[0]),
+			vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.Vow[1]),
+				vb2.Mul(archsimd.BroadcastFloat32x4(tri.Vow[2])))).Mul(vw)
+		vu.StoreArray(&quArr)
+		vv.StoreArray(&qvArr)
+		if hasAlbedo {
+			ap = computeAnisoParams(&sc.Textures[mat.AlbedoTex], quArr[1]-quArr[0], qvArr[1]-qvArr[0], quArr[2]-quArr[0], qvArr[2]-qvArr[0], useAniso)
+		} else if hasNormal {
+			ap = computeAnisoParams(&sc.Textures[mat.NormalTex], quArr[1]-quArr[0], qvArr[1]-qvArr[0], quArr[2]-quArr[0], qvArr[2]-qvArr[0], useAniso)
+		}
+	}
+
+	arArr := [4]float32{mat.BaseColor[0], mat.BaseColor[0], mat.BaseColor[0], mat.BaseColor[0]}
+	agArr := [4]float32{mat.BaseColor[1], mat.BaseColor[1], mat.BaseColor[1], mat.BaseColor[1]}
+	abArr := [4]float32{mat.BaseColor[2], mat.BaseColor[2], mat.BaseColor[2], mat.BaseColor[2]}
+	if hasAlbedo {
+		atex := &sc.Textures[mat.AlbedoTex]
+		for p := 0; p < 4; p++ {
+			if (mask & (1 << p)) == 0 {
+				continue
+			}
+			sr, sg, sb, _ := sampleTextureAniso(atex, ap, quArr[p], qvArr[p])
+			arArr[p] *= sr
+			agArr[p] *= sg
+			abArr[p] *= sb
+		}
+	}
+
+	vLR := archsimd.LoadFloat32x4Array(&arArr)
+	vLR = vLR.Mul(vLR)
+	vLG := archsimd.LoadFloat32x4Array(&agArr)
+	vLG = vLG.Mul(vLG)
+	vLB := archsimd.LoadFloat32x4Array(&abArr)
+	vLB = vLB.Mul(vLB)
+
+	vWPX := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.WXow[0]),
+		vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.WXow[1]),
+			vb2.Mul(archsimd.BroadcastFloat32x4(tri.WXow[2])))).Mul(vw)
+	vWPY := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.WYow[0]),
+		vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.WYow[1]),
+			vb2.Mul(archsimd.BroadcastFloat32x4(tri.WYow[2])))).Mul(vw)
+	vWPZ := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.WZow[0]),
+		vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.WZow[1]),
+			vb2.Mul(archsimd.BroadcastFloat32x4(tri.WZow[2])))).Mul(vw)
+
+	vNX := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.NXow[0]),
+		vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.NXow[1]),
+			vb2.Mul(archsimd.BroadcastFloat32x4(tri.NXow[2])))).Mul(vw)
+	vNY := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.NYow[0]),
+		vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.NYow[1]),
+			vb2.Mul(archsimd.BroadcastFloat32x4(tri.NYow[2])))).Mul(vw)
+	vNZ := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.NZow[0]),
+		vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.NZow[1]),
+			vb2.Mul(archsimd.BroadcastFloat32x4(tri.NZow[2])))).Mul(vw)
+	vNX, vNY, vNZ = simd4NormalizeSafe(vNX, vNY, vNZ, vZero, vOne, vEpsN)
+
+	if hasNormal {
+		ntex := &sc.Textures[mat.NormalTex]
+		nmipIdx := ap.MipIdx
+		if nmipIdx >= ntex.MipCount {
+			nmipIdx = ntex.MipCount - 1
+		}
+		nmip := &ntex.Mips[nmipIdx]
+		var tnxArr, tnyArr [4]float32
+		tnzArr := [4]float32{1, 1, 1, 1}
+		for p := 0; p < 4; p++ {
+			if (mask & (1 << p)) == 0 {
+				continue
+			}
+			nsr, nsg, nsb, _ := sampleMipBilinearGeneral(nmip, quArr[p], qvArr[p])
+			tnxArr[p] = nsr*2.0 - 1.0
+			tnyArr[p] = nsg*2.0 - 1.0
+			tnzArr[p] = nsb*2.0 - 1.0
+		}
+		vTNX := archsimd.LoadFloat32x4Array(&tnxArr)
+		vTNY := archsimd.LoadFloat32x4Array(&tnyArr)
+		vTNZ := archsimd.LoadFloat32x4Array(&tnzArr)
+		vTX := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.TXow[0]),
+			vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.TXow[1]),
+				vb2.Mul(archsimd.BroadcastFloat32x4(tri.TXow[2])))).Mul(vw)
+		vTY := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.TYow[0]),
+			vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.TYow[1]),
+				vb2.Mul(archsimd.BroadcastFloat32x4(tri.TYow[2])))).Mul(vw)
+		vTZ := vb0.MulAdd(archsimd.BroadcastFloat32x4(tri.TZow[0]),
+			vb1.MulAdd(archsimd.BroadcastFloat32x4(tri.TZow[1]),
+				vb2.Mul(archsimd.BroadcastFloat32x4(tri.TZow[2])))).Mul(vw)
+		vNegNdt := vZero.Sub(simd4Dot3(vNX, vNY, vNZ, vTX, vTY, vTZ))
+		vTX = vNegNdt.MulAdd(vNX, vTX)
+		vTY = vNegNdt.MulAdd(vNY, vTY)
+		vTZ = vNegNdt.MulAdd(vNZ, vTZ)
+		vTX, vTY, vTZ = simd4NormalizeSafe(vTX, vTY, vTZ, vZero, vOne, vEpsN)
+		vTanW := archsimd.BroadcastFloat32x4(tri.TanW)
+		vBX := vNY.Mul(vTZ).Sub(vNZ.Mul(vTY)).Mul(vTanW)
+		vBY := vNZ.Mul(vTX).Sub(vNX.Mul(vTZ)).Mul(vTanW)
+		vBZ := vNX.Mul(vTY).Sub(vNY.Mul(vTX)).Mul(vTanW)
+		vPNX := vTX.MulAdd(vTNX, vBX.MulAdd(vTNY, vNX.Mul(vTNZ)))
+		vPNY := vTY.MulAdd(vTNX, vBY.MulAdd(vTNY, vNY.Mul(vTNZ)))
+		vPNZ := vTZ.MulAdd(vTNX, vBZ.MulAdd(vTNY, vNZ.Mul(vTNZ)))
+		vNX, vNY, vNZ = simd4NormalizeSafe(vPNX, vPNY, vPNZ, vZero, vOne, vEpsN)
+	}
+
+	vHalf := archsimd.BroadcastFloat32x4(0.5)
+	vHemi := vNY.MulAdd(vHalf, vHalf)
+	vOutR := vLR.Mul(archsimd.BroadcastFloat32x4(0.14).MulAdd(vHemi, archsimd.BroadcastFloat32x4(0.10)))
+	vOutG := vLG.Mul(archsimd.BroadcastFloat32x4(0.15).MulAdd(vHemi, archsimd.BroadcastFloat32x4(0.11)))
+	vOutB := vLB.Mul(archsimd.BroadcastFloat32x4(0.16).MulAdd(vHemi, archsimd.BroadcastFloat32x4(0.14)))
+
+	vVX, vVY, vVZ := simd4NormalizeSafe(
+		archsimd.BroadcastFloat32x4(r.curCamPos.X).Sub(vWPX),
+		archsimd.BroadcastFloat32x4(r.curCamPos.Y).Sub(vWPY),
+		archsimd.BroadcastFloat32x4(r.curCamPos.Z).Sub(vWPZ),
+		vZero, vOne, vEpsN)
+
+	vD2Off := archsimd.BroadcastFloat32x4(0.25)
+	vSpecS := archsimd.BroadcastFloat32x4(0.22)
+	lights := r.Lights[:r.LightCount]
+	for li := range lights {
+		lgt := lights[li]
+		var vLX, vLY, vLZ, vAtten archsimd.Float32x4
+		if lgt.Type == rbLightDirectional {
+			vLX = archsimd.BroadcastFloat32x4(lgt.PX)
+			vLY = archsimd.BroadcastFloat32x4(lgt.PY)
+			vLZ = archsimd.BroadcastFloat32x4(lgt.PZ)
+			vAtten = archsimd.BroadcastFloat32x4(lgt.Intensity)
+		} else {
+			tlx := archsimd.BroadcastFloat32x4(lgt.PX).Sub(vWPX)
+			tly := archsimd.BroadcastFloat32x4(lgt.PY).Sub(vWPY)
+			tlz := archsimd.BroadcastFloat32x4(lgt.PZ).Sub(vWPZ)
+			d2 := simd4Dot3(tlx, tly, tlz, tlx, tly, tlz).Add(vD2Off)
+			inv := simd4Rsqrt(d2)
+			vLX = tlx.Mul(inv)
+			vLY = tly.Mul(inv)
+			vLZ = tlz.Mul(inv)
+			vAtten = archsimd.BroadcastFloat32x4(lgt.Intensity).Mul(inv.Mul(inv))
+		}
+		vNdl := simd4Dot3(vNX, vNY, vNZ, vLX, vLY, vLZ).Max(vZero)
+		vLit := vNdl.Greater(vZero)
+		if vLit.ToBits() != 0 {
+			vHX, vHY, vHZ := simd4NormalizeSafe(vLX.Add(vVX), vLY.Add(vVY), vLZ.Add(vVZ), vZero, vOne, vEpsN)
+			vNdh := simd4Dot3(vNX, vNY, vNZ, vHX, vHY, vHZ).Max(vZero)
+			vSpec := vNdh.Mul(vNdh)
+			vSpec = vSpec.Mul(vSpec)
+			vSpec = vSpec.Mul(vSpec)
+			vSpec = vSpec.Mul(vSpec)
+			vSpec = vSpec.Mul(vSpec)
+			vSpec = vSpec.Mul(vSpecS)
+			vDiff := vNdl.Mul(vAtten)
+			vSp := vSpec.Mul(vAtten).IfElse(vLit, vZero)
+			vOutR = vLR.MulAdd(vDiff, vSp).MulAdd(archsimd.BroadcastFloat32x4(lgt.CR), vOutR)
+			vOutG = vLG.MulAdd(vDiff, vSp).MulAdd(archsimd.BroadcastFloat32x4(lgt.CG), vOutG)
+			vOutB = vLB.MulAdd(vDiff, vSp).MulAdd(archsimd.BroadcastFloat32x4(lgt.CB), vOutB)
+		}
+	}
+
+	var orArr, ogArr, obArr [4]float32
+	vOutR.StoreArray(&orArr)
+	vOutG.StoreArray(&ogArr)
+	vOutB.StoreArray(&obArr)
+
+	w := int(r.Width)
+	cr, cg, cb := r.ColorR, r.ColorG, r.ColorB
+	for p := 0; p < 4; p++ {
+		if (mask & (1 << p)) == 0 {
+			continue
+		}
+		outR, outG, outB := orArr[p], ogArr[p], obArr[p]
+		if hasEmiss {
+			esr, esg, esb, _ := sampleMipBilinearGeneral(&sc.Textures[mat.EmissiveTex].Mips[0], quArr[p], qvArr[p])
+			outR += esr * esr
+			outG += esg * esg
+			outB += esb * esb
+		}
+		pidx := (int(qy)+(p>>1))*w + (int(qx) + (p & 1))
+		cr[pidx] = outR
+		cg[pidx] = outG
+		cb[pidx] = outB
+	}
+}
+
 /* -------------------------------------------------------------------------
  * Pass 7: 8-Wide AVX2 FXAA + Vectorized Sqrt Gamma
  * ------------------------------------------------------------------------- */

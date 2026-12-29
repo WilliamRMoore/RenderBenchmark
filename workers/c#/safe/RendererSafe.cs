@@ -70,6 +70,7 @@ public sealed class RendererSafe
 
         public int MinX, MaxX, MinY, MaxY;
         public float InvArea;
+        public float MinZ;
         public int MaterialIndex;
     }
 
@@ -178,9 +179,24 @@ public sealed class RendererSafe
     private sealed class TileScratch
     {
         public readonly float[] Depth = new float[TileSize * TileSize];
+        public readonly uint[] Vis = new uint[TileSize * TileSize];
         public readonly float[] Cr = new float[TileSize * TileSize];
         public readonly float[] Cg = new float[TileSize * TileSize];
         public readonly float[] Cb = new float[TileSize * TileSize];
+        public readonly float[] Qz = new float[4];
+        public readonly float[] Qu = new float[4];
+        public readonly float[] Qv = new float[4];
+        public readonly float[] Qlr = new float[4];
+        public readonly float[] Qlg = new float[4];
+        public readonly float[] Qlb = new float[4];
+        public readonly float[] Qtnx = new float[4];
+        public readonly float[] Qtny = new float[4];
+        public readonly float[] Qtnz = new float[4];
+        public readonly float[] OrA = new float[4];
+        public readonly float[] OgA = new float[4];
+        public readonly float[] ObA = new float[4];
+        public readonly int[] Qpidx = new int[4];
+        public readonly uint[] Ids = new uint[4];
     }
 
     private sealed class FxaaScratch
@@ -514,6 +530,7 @@ public sealed class RendererSafe
         st.MinY = minY & ~1;
         st.MaxY = maxY;
         st.InvArea = 1.0f / area;
+        st.MinZ = MathSimd.MinF(st.Sz0, MathSimd.MinF(st.Sz1, st.Sz2));
         st.MaterialIndex = matIdx;
         return true;
     }
@@ -684,6 +701,7 @@ public sealed class RendererSafe
                     st.MinY = minY & ~1;
                     st.MaxY = maxY;
                     st.InvArea = 1.0f / area;
+                    st.MinZ = MathSimd.MinF(st.Sz0, MathSimd.MinF(st.Sz1, st.Sz2));
                     st.MaterialIndex = matIdx;
 
                     BinSingleTri(binBase, nodeBase, ref nodeCount, in st, triCount);
@@ -1322,6 +1340,462 @@ public sealed class RendererSafe
         }
     }
 
+    private const uint VisEmpty = 0xFFFFFFFFu;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float ComputeTileMaxZ(ReadOnlySpan<float> depth, int tw, int th)
+    {
+        float maxZ = 0.0f;
+        if (Vector256.IsHardwareAccelerated && tw == TileSize)
+        {
+            Vector256<float> vMax = Vector256<float>.Zero;
+            for (int ly = 0; ly < th; ly++)
+            {
+                int row = ly << 5;
+                vMax = Vector256.Max(vMax, Vector256.Create<float>(depth.Slice(row, 8)));
+                vMax = Vector256.Max(vMax, Vector256.Create<float>(depth.Slice(row + 8, 8)));
+                vMax = Vector256.Max(vMax, Vector256.Create<float>(depth.Slice(row + 16, 8)));
+                vMax = Vector256.Max(vMax, Vector256.Create<float>(depth.Slice(row + 24, 8)));
+            }
+            Span<float> tmp = stackalloc float[8];
+            vMax.CopyTo(tmp);
+            for (int i = 0; i < 8; i++)
+                if (tmp[i] > maxZ) maxZ = tmp[i];
+            return maxZ;
+        }
+        for (int ly = 0; ly < th; ly++)
+        {
+            int row = ly << 5;
+            for (int lx = 0; lx < tw; lx++)
+                if (depth[row + lx] > maxZ) maxZ = depth[row + lx];
+        }
+        return maxZ;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void VisWriteTri<TShader>(
+        Scene scene,
+        ReadOnlySpan<uint> blobU32,
+        in ScreenTri st,
+        in Material mat,
+        uint visId,
+        TileScratch ts,
+        Span<float> depth,
+        Span<uint> vis,
+        int tMinX, int tMaxX, int tMinY, int tMaxY,
+        ref int unfilled)
+        where TShader : struct, IShaderFlags
+    {
+        if (TShader.AlphaCut && !TShader.HasAlbedo && mat.BaseColor3 < 0.5f) return;
+
+        int x0 = MathSimd.MaxI(st.MinX, tMinX) & ~1;
+        int x1 = MathSimd.MinI(st.MaxX, tMaxX);
+        int y0 = MathSimd.MaxI(st.MinY, tMinY) & ~1;
+        int y1 = MathSimd.MinI(st.MaxY, tMaxY);
+        if (x0 > x1 || y0 > y1) return;
+
+        float invArea = st.InvArea;
+        float step0X = (st.Sy1 - st.Sy2) * invArea;
+        float step0Y = (st.Sx2 - st.Sx1) * invArea;
+        float step1X = (st.Sy2 - st.Sy0) * invArea;
+        float step1Y = (st.Sx0 - st.Sx2) * invArea;
+        float startPx = x0 + 0.5f, startPy = y0 + 0.5f;
+        float rowB0 = EdgeFn(st.Sx1, st.Sy1, st.Sx2, st.Sy2, startPx, startPy) * invArea;
+        float rowB1 = EdgeFn(st.Sx2, st.Sy2, st.Sx0, st.Sy0, startPx, startPy) * invArea;
+
+        Vector128<float> qOff0 = Vector128.Create(0.0f, step0X, step0Y, step0X + step0Y);
+        Vector128<float> qOff1 = Vector128.Create(0.0f, step1X, step1Y, step1X + step1Y);
+        Vector128<float> vZero = Vector128<float>.Zero;
+        Vector128<float> vOne = Vector128<float>.One;
+        Vector128<float> vSz0 = Vector128.Create(st.Sz0);
+        Vector128<float> vSz1 = Vector128.Create(st.Sz1);
+        Vector128<float> vSz2 = Vector128.Create(st.Sz2);
+        bool enableAniso = _curEnableAniso;
+
+        void ProcessQuad(
+            int qx, int qy, float b0Cur, float b1Cur, uint boundMask, bool trivialIn,
+            in ScreenTri triRef, int matAlbedoTex, float matBaseA,
+            ReadOnlySpan<uint> blob, TileScratch scratch, Span<float> dSpan, Span<uint> vSpan, ref int unf)
+        {
+            float[] qz = scratch.Qz;
+            float[] qu = scratch.Qu;
+            float[] qv = scratch.Qv;
+            int[] qpidx = scratch.Qpidx;
+            Vector128<float> vB0 = Vector128.Create(b0Cur) + qOff0;
+            Vector128<float> vB1 = Vector128.Create(b1Cur) + qOff1;
+            Vector128<float> vB2 = vOne - vB0 - vB1;
+            uint mask = boundMask;
+            if (!trivialIn)
+            {
+                Vector128<float> vCov =
+                    Vector128.GreaterThanOrEqual(vB0, vZero) &
+                    Vector128.GreaterThanOrEqual(vB1, vZero) &
+                    Vector128.GreaterThanOrEqual(vB2, vZero);
+                mask &= vCov.ExtractMostSignificantBits();
+                if (mask == 0) return;
+            }
+            Vector128<float> vZ = MathSimd.Fmadd4(vB0, vSz0, MathSimd.Fmadd4(vB1, vSz1, vB2 * vSz2));
+            vZ.CopyTo(qz);
+            int row0 = (qy - tMinY) << 5;
+            int row1 = row0 + TileSize;
+            qpidx[0] = row0 + (qx - tMinX);
+            qpidx[1] = qpidx[0] + 1;
+            qpidx[2] = row1 + (qx - tMinX);
+            qpidx[3] = qpidx[2] + 1;
+
+            if (TShader.AlphaCut && TShader.HasAlbedo)
+            {
+                uint survive = 0;
+                for (int p = 0; p < 4; p++)
+                {
+                    if ((mask & (1u << p)) == 0) continue;
+                    float z = qz[p];
+                    if (z >= 0.0f && z <= 1.0f && z < dSpan[qpidx[p]]) survive |= 1u << p;
+                }
+                if (survive == 0) return;
+                Vector128<float> vInvW = MathSimd.Fmadd4(vB0, Vector128.Create(triRef.InvW0),
+                                         MathSimd.Fmadd4(vB1, Vector128.Create(triRef.InvW1), vB2 * Vector128.Create(triRef.InvW2)));
+                Vector128<float> vW = Sse.IsSupported
+                    ? Sse.Reciprocal(vInvW) * (Vector128.Create(2.0f) - vInvW * Sse.Reciprocal(vInvW))
+                    : vOne / vInvW;
+                Vector128<float> vU = MathSimd.Fmadd4(vB0, Vector128.Create(triRef.UOw0),
+                                      MathSimd.Fmadd4(vB1, Vector128.Create(triRef.UOw1), vB2 * Vector128.Create(triRef.UOw2))) * vW;
+                Vector128<float> vV = MathSimd.Fmadd4(vB0, Vector128.Create(triRef.VOw0),
+                                      MathSimd.Fmadd4(vB1, Vector128.Create(triRef.VOw1), vB2 * Vector128.Create(triRef.VOw2))) * vW;
+                vU.CopyTo(qu); vV.CopyTo(qv);
+                ref readonly Texture atex = ref scene.Textures[matAlbedoTex];
+                AnisoParams ap = ComputeAnisoParams(in atex, qu[1] - qu[0], qv[1] - qv[0], qu[2] - qu[0], qv[2] - qv[0], enableAniso);
+                while (survive != 0)
+                {
+                    int p = BitOperations.TrailingZeroCount(survive);
+                    survive &= survive - 1u;
+                    TexSample s = SampleTextureAnisoFast(blob, in atex, in ap, qu[p], qv[p]);
+                    if (s.A * matBaseA < 0.5f) continue;
+                    int pidx = qpidx[p];
+                    if (unf != 0 && dSpan[pidx] == 1.0f) unf--;
+                    dSpan[pidx] = qz[p];
+                    vSpan[pidx] = visId;
+                }
+            }
+            else
+            {
+                while (mask != 0)
+                {
+                    int p = BitOperations.TrailingZeroCount(mask);
+                    mask &= mask - 1u;
+                    float z = qz[p];
+                    int pidx = qpidx[p];
+                    if (z >= 0.0f && z <= 1.0f && z < dSpan[pidx])
+                    {
+                        if (unf != 0 && dSpan[pidx] == 1.0f) unf--;
+                        dSpan[pidx] = z;
+                        vSpan[pidx] = visId;
+                    }
+                }
+            }
+        }
+
+        int mAlbedo = mat.AlbedoTex;
+        float mBaseA = mat.BaseColor3;
+
+        if ((x1 - x0) >= 7 && (y1 - y0) >= 7)
+        {
+            float blockRowB0 = rowB0, blockRowB1 = rowB1;
+            for (int by = y0; by <= y1; by += 8)
+            {
+                int byEnd = MathSimd.MinI(by + 7, y1);
+                float dy = byEnd - by;
+                float blkB0 = blockRowB0, blkB1 = blockRowB1;
+                for (int bx = x0; bx <= x1; bx += 8)
+                {
+                    int bxEnd = MathSimd.MinI(bx + 7, x1);
+                    float dx = bxEnd - bx;
+                    float c00_0 = blkB0, c00_1 = blkB1, c00_2 = 1.0f - c00_0 - c00_1;
+                    float c10_0 = blkB0 + step0X * dx, c10_1 = blkB1 + step1X * dx, c10_2 = 1.0f - c10_0 - c10_1;
+                    float c01_0 = blkB0 + step0Y * dy, c01_1 = blkB1 + step1Y * dy, c01_2 = 1.0f - c01_0 - c01_1;
+                    float c11_0 = c10_0 + step0Y * dy, c11_1 = c10_1 + step1Y * dy, c11_2 = 1.0f - c11_0 - c11_1;
+                    if ((c00_0 < 0.0f && c10_0 < 0.0f && c01_0 < 0.0f && c11_0 < 0.0f) ||
+                        (c00_1 < 0.0f && c10_1 < 0.0f && c01_1 < 0.0f && c11_1 < 0.0f) ||
+                        (c00_2 < 0.0f && c10_2 < 0.0f && c01_2 < 0.0f && c11_2 < 0.0f))
+                    {
+                        blkB0 += step0X * 8.0f; blkB1 += step1X * 8.0f; continue;
+                    }
+                    bool trivialIn =
+                        (c00_0 >= 0.0f && c10_0 >= 0.0f && c01_0 >= 0.0f && c11_0 >= 0.0f) &&
+                        (c00_1 >= 0.0f && c10_1 >= 0.0f && c01_1 >= 0.0f && c11_1 >= 0.0f) &&
+                        (c00_2 >= 0.0f && c10_2 >= 0.0f && c01_2 >= 0.0f && c11_2 >= 0.0f);
+                    float rb0 = blkB0, rb1 = blkB1;
+                    for (int qy = by; qy <= byEnd; qy += 2)
+                    {
+                        uint yMask = qy + 1 <= byEnd ? 0xFu : 0x3u;
+                        float b0Cur = rb0, b1Cur = rb1;
+                        for (int qx = bx; qx <= bxEnd; qx += 2)
+                        {
+                            uint xMask = qx + 1 <= bxEnd ? 0xFu : 0x5u;
+                            ProcessQuad(qx, qy, b0Cur, b1Cur, xMask & yMask, trivialIn, in st, mAlbedo, mBaseA, blobU32, ts, depth, vis, ref unfilled);
+                            b0Cur += step0X * 2.0f; b1Cur += step1X * 2.0f;
+                        }
+                        rb0 += step0Y * 2.0f; rb1 += step1Y * 2.0f;
+                    }
+                    blkB0 += step0X * 8.0f; blkB1 += step1X * 8.0f;
+                }
+                blockRowB0 += step0Y * 8.0f; blockRowB1 += step1Y * 8.0f;
+            }
+            return;
+        }
+
+        for (int qy = y0; qy <= y1; qy += 2)
+        {
+            uint yMask = qy + 1 <= y1 ? 0xFu : 0x3u;
+            float b0Cur = rowB0, b1Cur = rowB1;
+            for (int qx = x0; qx <= x1; qx += 2)
+            {
+                uint xMask = qx + 1 <= x1 ? 0xFu : 0x5u;
+                ProcessQuad(qx, qy, b0Cur, b1Cur, xMask & yMask, false, in st, mAlbedo, mBaseA, blobU32, ts, depth, vis, ref unfilled);
+                b0Cur += step0X * 2.0f; b1Cur += step1X * 2.0f;
+            }
+            rowB0 += step0Y * 2.0f; rowB1 += step1Y * 2.0f;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ShadeVisQuad<TShader>(
+        Scene scene,
+        ReadOnlySpan<uint> blobU32,
+        in ScreenTri st,
+        in Material mat,
+        TileScratch ts,
+        int qx, int qy, int tMinX, int tMinY, uint mask,
+        Span<float> dstR, Span<float> dstG, Span<float> dstB)
+        where TShader : struct, IShaderFlags
+    {
+        float invArea = st.InvArea;
+        float step0X = (st.Sy1 - st.Sy2) * invArea;
+        float step0Y = (st.Sx2 - st.Sx1) * invArea;
+        float step1X = (st.Sy2 - st.Sy0) * invArea;
+        float step1Y = (st.Sx0 - st.Sx2) * invArea;
+        float px0 = qx + 0.5f, py0 = qy + 0.5f;
+        float b0_0 = EdgeFn(st.Sx1, st.Sy1, st.Sx2, st.Sy2, px0, py0) * invArea;
+        float b1_0 = EdgeFn(st.Sx2, st.Sy2, st.Sx0, st.Sy0, px0, py0) * invArea;
+
+        Vector128<float> vB0 = Vector128.Create(b0_0) + Vector128.Create(0.0f, step0X, step0Y, step0X + step0Y);
+        Vector128<float> vB1 = Vector128.Create(b1_0) + Vector128.Create(0.0f, step1X, step1Y, step1X + step1Y);
+        Vector128<float> vOne = Vector128<float>.One;
+        Vector128<float> vZero = Vector128<float>.Zero;
+        Vector128<float> vHalf = Vector128.Create(0.5f);
+        Vector128<float> vEpsN = Vector128.Create(1e-12f);
+        Vector128<float> vNegOne = Vector128.Create(-1.0f);
+        Vector128<float> vSpecS = Vector128.Create(0.22f);
+        Vector128<float> vD2Off = Vector128.Create(0.25f);
+        Vector128<float> vB2 = vOne - vB0 - vB1;
+
+        Vector128<float> vInvW = MathSimd.Fmadd4(vB0, Vector128.Create(st.InvW0),
+                                 MathSimd.Fmadd4(vB1, Vector128.Create(st.InvW1), vB2 * Vector128.Create(st.InvW2)));
+        Vector128<float> vW = Sse.IsSupported
+            ? Sse.Reciprocal(vInvW) * (Vector128.Create(2.0f) - vInvW * Sse.Reciprocal(vInvW))
+            : vOne / vInvW;
+
+        float[] qu = ts.Qu;
+        float[] qv = ts.Qv;
+        float[] qlr = ts.Qlr;
+        float[] qlg = ts.Qlg;
+        float[] qlb = ts.Qlb;
+        float[] qtnx = ts.Qtnx;
+        float[] qtny = ts.Qtny;
+        float[] qtnz = ts.Qtnz;
+        float[] orA = ts.OrA;
+        float[] ogA = ts.OgA;
+        float[] obA = ts.ObA;
+
+        Vector128<float> vU = MathSimd.Fmadd4(vB0, Vector128.Create(st.UOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.UOw1), vB2 * Vector128.Create(st.UOw2))) * vW;
+        Vector128<float> vV = MathSimd.Fmadd4(vB0, Vector128.Create(st.VOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.VOw1), vB2 * Vector128.Create(st.VOw2))) * vW;
+        vU.CopyTo(qu); vV.CopyTo(qv);
+
+        AnisoParams ap = default;
+        int normMip = 0;
+        if (TShader.HasAlbedo)
+        {
+            ref readonly Texture atex = ref scene.Textures[mat.AlbedoTex];
+            ap = ComputeAnisoParams(in atex, qu[1] - qu[0], qv[1] - qv[0], qu[2] - qu[0], qv[2] - qv[0], _curEnableAniso);
+            if (TShader.HasNormal)
+            {
+                int nmax = scene.Textures[mat.NormalTex].MipCount - 1;
+                normMip = ap.MipIdx > nmax ? nmax : ap.MipIdx;
+            }
+        }
+        else if (TShader.HasNormal)
+        {
+            ref readonly Texture ntex = ref scene.Textures[mat.NormalTex];
+            ap = ComputeAnisoParams(in ntex, qu[1] - qu[0], qv[1] - qv[0], qu[2] - qu[0], qv[2] - qv[0], _curEnableAniso);
+            int nmax = ntex.MipCount - 1;
+            normMip = ap.MipIdx > nmax ? nmax : ap.MipIdx;
+        }
+
+        for (int p = 0; p < 4; p++)
+        {
+            if ((mask & (1u << p)) == 0)
+            {
+                qlr[p] = qlg[p] = qlb[p] = qtnx[p] = qtny[p] = 0.0f;
+                qtnz[p] = 1.0f;
+                continue;
+            }
+            if (TShader.HasAlbedo)
+            {
+                ref readonly Texture atex = ref scene.Textures[mat.AlbedoTex];
+                TexSample s = SampleTextureAnisoFast(blobU32, in atex, in ap, qu[p], qv[p]);
+                float r = s.R * mat.BaseColor0, g = s.G * mat.BaseColor1, b = s.B * mat.BaseColor2;
+                qlr[p] = r * r; qlg[p] = g * g; qlb[p] = b * b;
+            }
+            else
+            {
+                qlr[p] = mat.BaseColor0 * mat.BaseColor0;
+                qlg[p] = mat.BaseColor1 * mat.BaseColor1;
+                qlb[p] = mat.BaseColor2 * mat.BaseColor2;
+            }
+            if (TShader.HasNormal)
+            {
+                ref readonly TextureMip nmip = ref scene.Textures[mat.NormalTex].Mips[normMip];
+                TexSample ns = SampleMipBilinear(blobU32, in nmip, qu[p], qv[p]);
+                qtnx[p] = ns.R * 2.0f - 1.0f; qtny[p] = ns.G * 2.0f - 1.0f; qtnz[p] = ns.B * 2.0f - 1.0f;
+            }
+        }
+
+        Vector128<float> vLr = Vector128.Create(qlr);
+        Vector128<float> vLg = Vector128.Create(qlg);
+        Vector128<float> vLb = Vector128.Create(qlb);
+
+        Vector128<float> vWpx = MathSimd.Fmadd4(vB0, Vector128.Create(st.WxOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.WxOw1), vB2 * Vector128.Create(st.WxOw2))) * vW;
+        Vector128<float> vWpy = MathSimd.Fmadd4(vB0, Vector128.Create(st.WyOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.WyOw1), vB2 * Vector128.Create(st.WyOw2))) * vW;
+        Vector128<float> vWpz = MathSimd.Fmadd4(vB0, Vector128.Create(st.WzOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.WzOw1), vB2 * Vector128.Create(st.WzOw2))) * vW;
+
+        Vector128<float> vNx = MathSimd.Fmadd4(vB0, Vector128.Create(st.NxOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.NxOw1), vB2 * Vector128.Create(st.NxOw2))) * vW;
+        Vector128<float> vNy = MathSimd.Fmadd4(vB0, Vector128.Create(st.NyOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.NyOw1), vB2 * Vector128.Create(st.NyOw2))) * vW;
+        Vector128<float> vNz = MathSimd.Fmadd4(vB0, Vector128.Create(st.NzOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.NzOw1), vB2 * Vector128.Create(st.NzOw2))) * vW;
+        {
+            Vector128<float> len2 = MathSimd.Dot3_4(vNx, vNy, vNz, vNx, vNy, vNz);
+            Vector128<float> ok = Vector128.GreaterThan(len2, vEpsN);
+            Vector128<float> inv = MathSimd.Rsqrt4(Vector128.Max(len2, vEpsN));
+            vNx = MathSimd.Select4(ok, vNx * inv, vZero); vNy = MathSimd.Select4(ok, vNy * inv, vOne); vNz = MathSimd.Select4(ok, vNz * inv, vZero);
+        }
+
+        if (TShader.HasNormal)
+        {
+            Vector128<float> vTnx = Vector128.Create(qtnx), vTny = Vector128.Create(qtny), vTnz = Vector128.Create(qtnz);
+            Vector128<float> vTx = MathSimd.Fmadd4(vB0, Vector128.Create(st.TxOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.TxOw1), vB2 * Vector128.Create(st.TxOw2))) * vW;
+            Vector128<float> vTy = MathSimd.Fmadd4(vB0, Vector128.Create(st.TyOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.TyOw1), vB2 * Vector128.Create(st.TyOw2))) * vW;
+            Vector128<float> vTz = MathSimd.Fmadd4(vB0, Vector128.Create(st.TzOw0), MathSimd.Fmadd4(vB1, Vector128.Create(st.TzOw1), vB2 * Vector128.Create(st.TzOw2))) * vW;
+            Vector128<float> negNdt = vNegOne * MathSimd.Dot3_4(vNx, vNy, vNz, vTx, vTy, vTz);
+            vTx = MathSimd.Fmadd4(negNdt, vNx, vTx); vTy = MathSimd.Fmadd4(negNdt, vNy, vTy); vTz = MathSimd.Fmadd4(negNdt, vNz, vTz);
+            {
+                Vector128<float> len2 = MathSimd.Dot3_4(vTx, vTy, vTz, vTx, vTy, vTz);
+                Vector128<float> ok = Vector128.GreaterThan(len2, vEpsN);
+                Vector128<float> inv = MathSimd.Rsqrt4(Vector128.Max(len2, vEpsN));
+                vTx = MathSimd.Select4(ok, vTx * inv, vZero); vTy = MathSimd.Select4(ok, vTy * inv, vOne); vTz = MathSimd.Select4(ok, vTz * inv, vZero);
+            }
+            Vector128<float> vTanW = Vector128.Create(st.TanW);
+            Vector128<float> vBx = (vNy * vTz - vNz * vTy) * vTanW;
+            Vector128<float> vBy = (vNz * vTx - vNx * vTz) * vTanW;
+            Vector128<float> vBz = (vNx * vTy - vNy * vTx) * vTanW;
+            Vector128<float> pnx = MathSimd.Fmadd4(vTx, vTnx, MathSimd.Fmadd4(vBx, vTny, vNx * vTnz));
+            Vector128<float> pny = MathSimd.Fmadd4(vTy, vTnx, MathSimd.Fmadd4(vBy, vTny, vNy * vTnz));
+            Vector128<float> pnz = MathSimd.Fmadd4(vTz, vTnx, MathSimd.Fmadd4(vBz, vTny, vNz * vTnz));
+            {
+                Vector128<float> len2 = MathSimd.Dot3_4(pnx, pny, pnz, pnx, pny, pnz);
+                Vector128<float> ok = Vector128.GreaterThan(len2, vEpsN);
+                Vector128<float> inv = MathSimd.Rsqrt4(Vector128.Max(len2, vEpsN));
+                vNx = MathSimd.Select4(ok, pnx * inv, vZero); vNy = MathSimd.Select4(ok, pny * inv, vOne); vNz = MathSimd.Select4(ok, pnz * inv, vZero);
+            }
+        }
+
+        Vector128<float> vHemi = MathSimd.Fmadd4(vNy, vHalf, vHalf);
+        Vector128<float> vOutR = vLr * MathSimd.Fmadd4(Vector128.Create(0.14f), vHemi, Vector128.Create(0.10f));
+        Vector128<float> vOutG = vLg * MathSimd.Fmadd4(Vector128.Create(0.15f), vHemi, Vector128.Create(0.11f));
+        Vector128<float> vOutB = vLb * MathSimd.Fmadd4(Vector128.Create(0.16f), vHemi, Vector128.Create(0.14f));
+
+        Vector128<float> vVx = Vector128.Create(_curCamX) - vWpx;
+        Vector128<float> vVy = Vector128.Create(_curCamY) - vWpy;
+        Vector128<float> vVz = Vector128.Create(_curCamZ) - vWpz;
+        {
+            Vector128<float> len2 = MathSimd.Dot3_4(vVx, vVy, vVz, vVx, vVy, vVz);
+            Vector128<float> ok = Vector128.GreaterThan(len2, vEpsN);
+            Vector128<float> inv = MathSimd.Rsqrt4(Vector128.Max(len2, vEpsN));
+            vVx = MathSimd.Select4(ok, vVx * inv, vZero); vVy = MathSimd.Select4(ok, vVy * inv, vOne); vVz = MathSimd.Select4(ok, vVz * inv, vZero);
+        }
+
+        int dirCount = _curDirLightCount;
+        for (int li = 0; li < dirCount; li++)
+        {
+            ref readonly PreparedLight lgt = ref _dirLights[li];
+            Vector128<float> vLx = Vector128.Create(lgt.Px), vLy = Vector128.Create(lgt.Py), vLz = Vector128.Create(lgt.Pz);
+            Vector128<float> vAtten = Vector128.Create(lgt.Intensity);
+            Vector128<float> vNdl = Vector128.Max(vZero, MathSimd.Dot3_4(vNx, vNy, vNz, vLx, vLy, vLz));
+            Vector128<float> vLit = Vector128.GreaterThan(vNdl, vZero);
+            if (vLit.ExtractMostSignificantBits() != 0)
+            {
+                Vector128<float> vHx = vLx + vVx, vHy = vLy + vVy, vHz = vLz + vVz;
+                Vector128<float> hlen2 = MathSimd.Dot3_4(vHx, vHy, vHz, vHx, vHy, vHz);
+                Vector128<float> hok = Vector128.GreaterThan(hlen2, vEpsN);
+                Vector128<float> hinv = MathSimd.Rsqrt4(Vector128.Max(hlen2, vEpsN));
+                vHx = MathSimd.Select4(hok, vHx * hinv, vZero); vHy = MathSimd.Select4(hok, vHy * hinv, vOne); vHz = MathSimd.Select4(hok, vHz * hinv, vZero);
+                Vector128<float> vNdh = Vector128.Max(vZero, MathSimd.Dot3_4(vNx, vNy, vNz, vHx, vHy, vHz));
+                Vector128<float> vSpec = vNdh * vNdh;
+                vSpec *= vSpec; vSpec *= vSpec; vSpec *= vSpec; vSpec *= vSpec; vSpec *= vSpecS;
+                Vector128<float> vDiff = vNdl * vAtten;
+                Vector128<float> vSp = vLit & (vSpec * vAtten);
+                vOutR = MathSimd.Fmadd4(MathSimd.Fmadd4(vLr, vDiff, vSp), Vector128.Create(lgt.Cr), vOutR);
+                vOutG = MathSimd.Fmadd4(MathSimd.Fmadd4(vLg, vDiff, vSp), Vector128.Create(lgt.Cg), vOutG);
+                vOutB = MathSimd.Fmadd4(MathSimd.Fmadd4(vLb, vDiff, vSp), Vector128.Create(lgt.Cb), vOutB);
+            }
+        }
+
+        int ptCount = _curPtLightCount;
+        for (int li = 0; li < ptCount; li++)
+        {
+            ref readonly PreparedLight lgt = ref _ptLights[li];
+            Vector128<float> tlx = Vector128.Create(lgt.Px) - vWpx;
+            Vector128<float> tly = Vector128.Create(lgt.Py) - vWpy;
+            Vector128<float> tlz = Vector128.Create(lgt.Pz) - vWpz;
+            Vector128<float> d2 = MathSimd.Dot3_4(tlx, tly, tlz, tlx, tly, tlz) + vD2Off;
+            Vector128<float> inv = MathSimd.Rsqrt4(d2);
+            Vector128<float> vLx = tlx * inv, vLy = tly * inv, vLz = tlz * inv;
+            Vector128<float> vAtten = Vector128.Create(lgt.Intensity) / d2;
+            Vector128<float> vNdl = Vector128.Max(vZero, MathSimd.Dot3_4(vNx, vNy, vNz, vLx, vLy, vLz));
+            Vector128<float> vLit = Vector128.GreaterThan(vNdl, vZero);
+            if (vLit.ExtractMostSignificantBits() != 0)
+            {
+                Vector128<float> vHx = vLx + vVx, vHy = vLy + vVy, vHz = vLz + vVz;
+                Vector128<float> hlen2 = MathSimd.Dot3_4(vHx, vHy, vHz, vHx, vHy, vHz);
+                Vector128<float> hok = Vector128.GreaterThan(hlen2, vEpsN);
+                Vector128<float> hinv = MathSimd.Rsqrt4(Vector128.Max(hlen2, vEpsN));
+                vHx = MathSimd.Select4(hok, vHx * hinv, vZero); vHy = MathSimd.Select4(hok, vHy * hinv, vOne); vHz = MathSimd.Select4(hok, vHz * hinv, vZero);
+                Vector128<float> vNdh = Vector128.Max(vZero, MathSimd.Dot3_4(vNx, vNy, vNz, vHx, vHy, vHz));
+                Vector128<float> vSpec = vNdh * vNdh;
+                vSpec *= vSpec; vSpec *= vSpec; vSpec *= vSpec; vSpec *= vSpec; vSpec *= vSpecS;
+                Vector128<float> vDiff = vNdl * vAtten;
+                Vector128<float> vSp = vLit & (vSpec * vAtten);
+                vOutR = MathSimd.Fmadd4(MathSimd.Fmadd4(vLr, vDiff, vSp), Vector128.Create(lgt.Cr), vOutR);
+                vOutG = MathSimd.Fmadd4(MathSimd.Fmadd4(vLg, vDiff, vSp), Vector128.Create(lgt.Cg), vOutG);
+                vOutB = MathSimd.Fmadd4(MathSimd.Fmadd4(vLb, vDiff, vSp), Vector128.Create(lgt.Cb), vOutB);
+            }
+        }
+
+        vOutR.CopyTo(orA); vOutG.CopyTo(ogA); vOutB.CopyTo(obA);
+        while (mask != 0)
+        {
+            int p = BitOperations.TrailingZeroCount(mask);
+            mask &= mask - 1u;
+            float outR = orA[p], outG = ogA[p], outB = obA[p];
+            if (TShader.HasEmiss)
+            {
+                ref readonly TextureMip emip = ref scene.Textures[mat.EmissiveTex].Mips[0];
+                TexSample es = SampleMipBilinear(blobU32, in emip, qu[p], qv[p]);
+                outR += es.R * es.R; outG += es.G * es.G; outB += es.B * es.B;
+            }
+            int pidx = ((qy - tMinY + (p >> 1)) << 5) | (qx - tMinX + (p & 1));
+            dstR[pidx] = outR; dstG[pidx] = outG; dstB[pidx] = outB;
+        }
+    }
+
     private void RasterizeTileJob(int tileIdx)
     {
         Scene scene = _curScene!;
@@ -1336,19 +1810,19 @@ public sealed class RendererSafe
         int tw = tMaxX - tMinX + 1;
         int th = tMaxY - tMinY + 1;
 
-        // 16 KB L1d-resident per-worker TileTarget (100% safe, zero per-tile zero-init, zero GC!)
         TileScratch ts = _tlsTile ??= new TileScratch();
         Span<float> tDepth = ts.Depth;
+        Span<uint> tVis = ts.Vis;
         Span<float> tCr = ts.Cr;
         Span<float> tCg = ts.Cg;
         Span<float> tCb = ts.Cb;
-
         float invH = _height > 1 ? 1.0f / (_height - 1) : 0.0f;
         for (int ly = 0; ly < th; ly++)
         {
             float t = (tMinY + ly) * invH;
             int row = ly << 5;
             tDepth.Slice(row, tw).Fill(1.0f);
+            tVis.Slice(row, tw).Fill(VisEmpty);
             tCr.Slice(row, tw).Fill(0.06f + 0.16f * t);
             tCg.Slice(row, tw).Fill(0.09f + 0.17f * t);
             tCb.Slice(row, tw).Fill(0.16f + 0.18f * t);
@@ -1356,59 +1830,123 @@ public sealed class RendererSafe
 
         bool enableNormal = _curEnableNormal;
         bool enableAlpha = _curEnableAlpha;
+        int unfilled = tw * th;
+        float tileMaxZ = 1.0f;
+        int trisSinceHiZ = 0;
 
         for (int ci = 0; ci < _totalChunks; ci++)
         {
             int binHead = _chunkBins[ci * _tileCount + tileIdx].Head;
             if (binHead < 0) continue;
-
             int triBase = ci * _triPerChunkCap;
             int nodeBase = ci * _nodePerChunkCap;
             int nodeIdx = binHead;
-
             while (nodeIdx >= 0)
             {
                 ref readonly TileBinNode node = ref _nodePool[nodeBase + nodeIdx];
                 for (int i = 0; i < node.Count; i++)
                 {
-                    ref readonly ScreenTri st = ref _triPool[triBase + node.Indices[i]];
+                    int localIdx = (int)node.Indices[i];
+                    ref readonly ScreenTri st = ref _triPool[triBase + localIdx];
+                    if (tileMaxZ < 1.0f && st.MinZ >= tileMaxZ) continue;
                     ref readonly Material mat = ref scene.Materials[st.MaterialIndex];
+                    bool alphaCut = enableAlpha && (mat.Flags & RbProtocol.MatAlphaCutout) != 0;
+                    bool hasAlbedo = mat.AlbedoTex >= 0;
+                    uint visId = ((uint)ci << 24) | (uint)localIdx;
 
-                    int perm =
-                        (mat.AlbedoTex >= 0 ? 8 : 0) |
-                        (enableNormal && mat.NormalTex >= 0 ? 4 : 0) |
-                        (enableAlpha && (mat.Flags & RbProtocol.MatAlphaCutout) != 0 ? 2 : 0) |
-                        (mat.EmissiveTex >= 0 ? 1 : 0);
+                    if (!alphaCut)
+                        VisWriteTri<S_0000>(scene, blobU32, in st, in mat, visId, ts, tDepth, tVis, tMinX, tMaxX, tMinY, tMaxY, ref unfilled);
+                    else if (hasAlbedo)
+                        VisWriteTri<S_1010>(scene, blobU32, in st, in mat, visId, ts, tDepth, tVis, tMinX, tMaxX, tMinY, tMaxY, ref unfilled);
+                    else
+                        VisWriteTri<S_0010>(scene, blobU32, in st, in mat, visId, ts, tDepth, tVis, tMinX, tMaxX, tMinY, tMaxY, ref unfilled);
 
-                    switch (perm)
+                    if (unfilled == 0 && (tileMaxZ >= 1.0f || ++trisSinceHiZ >= 64))
                     {
-                        case 0:  RasterizeTri<S_0000>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 1:  RasterizeTri<S_0001>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 2:  RasterizeTri<S_0010>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 3:  RasterizeTri<S_0011>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 4:  RasterizeTri<S_0100>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 5:  RasterizeTri<S_0101>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 6:  RasterizeTri<S_0110>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 7:  RasterizeTri<S_0111>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 8:  RasterizeTri<S_1000>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 9:  RasterizeTri<S_1001>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 10: RasterizeTri<S_1010>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 11: RasterizeTri<S_1011>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 12: RasterizeTri<S_1100>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 13: RasterizeTri<S_1101>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 14: RasterizeTri<S_1110>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
-                        case 15: RasterizeTri<S_1111>(scene, blobU32, in st, in mat, tDepth, tCr, tCg, tCb, tMinX, tMaxX, tMinY, tMaxY); break;
+                        tileMaxZ = ComputeTileMaxZ(tDepth, tw, th);
+                        trisSinceHiZ = 0;
                     }
                 }
                 nodeIdx = node.Next;
             }
         }
 
-        // Flush completed L1d-resident TileTarget into row-major linear color buffers for FXAA
         Span<float> dstR = _colorR;
         Span<float> dstG = _colorG;
         Span<float> dstB = _colorB;
         int fbW = _width;
+
+        void DispatchShade(uint visId, int qx, int qy, uint mask, ReadOnlySpan<uint> blob, TileScratch scratch, Span<float> dR, Span<float> dG, Span<float> dB)
+        {
+            int ci = (int)(visId >> 24);
+            int li = (int)(visId & 0x00FFFFFFu);
+            ref readonly ScreenTri st = ref _triPool[ci * _triPerChunkCap + li];
+            ref readonly Material mat = ref scene.Materials[st.MaterialIndex];
+            int perm =
+                (mat.AlbedoTex >= 0 ? 4 : 0) |
+                (enableNormal && mat.NormalTex >= 0 ? 2 : 0) |
+                (mat.EmissiveTex >= 0 ? 1 : 0);
+            switch (perm)
+            {
+                case 0: ShadeVisQuad<S_0000>(scene, blob, in st, in mat, scratch, qx, qy, tMinX, tMinY, mask, dR, dG, dB); break;
+                case 1: ShadeVisQuad<S_0001>(scene, blob, in st, in mat, scratch, qx, qy, tMinX, tMinY, mask, dR, dG, dB); break;
+                case 2: ShadeVisQuad<S_0100>(scene, blob, in st, in mat, scratch, qx, qy, tMinX, tMinY, mask, dR, dG, dB); break;
+                case 3: ShadeVisQuad<S_0101>(scene, blob, in st, in mat, scratch, qx, qy, tMinX, tMinY, mask, dR, dG, dB); break;
+                case 4: ShadeVisQuad<S_1000>(scene, blob, in st, in mat, scratch, qx, qy, tMinX, tMinY, mask, dR, dG, dB); break;
+                case 5: ShadeVisQuad<S_1001>(scene, blob, in st, in mat, scratch, qx, qy, tMinX, tMinY, mask, dR, dG, dB); break;
+                case 6: ShadeVisQuad<S_1100>(scene, blob, in st, in mat, scratch, qx, qy, tMinX, tMinY, mask, dR, dG, dB); break;
+                default: ShadeVisQuad<S_1101>(scene, blob, in st, in mat, scratch, qx, qy, tMinX, tMinY, mask, dR, dG, dB); break;
+            }
+        }
+
+        uint[] ids = ts.Ids;
+        for (int ly = 0; ly < th; ly += 2)
+        {
+            uint yMask = ly + 1 < th ? 0xFu : 0x3u;
+            int qy = tMinY + ly;
+            int visRow0 = ly << 5;
+            int visRow1 = (ly + 1) << 5;
+
+            for (int lx = 0; lx < tw; lx += 2)
+            {
+                uint xMask = lx + 1 < tw ? 0xFu : 0x5u;
+                uint valid = xMask & yMask;
+                int qx = tMinX + lx;
+                uint id0 = tVis[visRow0 + lx];
+                uint id1 = (valid & 2u) != 0 ? tVis[visRow0 + lx + 1] : VisEmpty;
+                uint id2 = (valid & 4u) != 0 ? tVis[visRow1 + lx] : VisEmpty;
+                uint id3 = (valid & 8u) != 0 ? tVis[visRow1 + lx + 1] : VisEmpty;
+
+                if ((id0 & id1 & id2 & id3) == VisEmpty) continue;
+                if (id0 != VisEmpty &&
+                    ((valid & 2u) == 0 || id1 == id0) &&
+                    ((valid & 4u) == 0 || id2 == id0) &&
+                    ((valid & 8u) == 0 || id3 == id0))
+                {
+                    DispatchShade(id0, qx, qy, valid, blobU32, ts, tCr, tCg, tCb);
+                    continue;
+                }
+                ids[0] = id0; ids[1] = id1; ids[2] = id2; ids[3] = id3;
+                uint rem = valid;
+                while (rem != 0)
+                {
+                    int first = BitOperations.TrailingZeroCount(rem);
+                    uint tid = ids[first];
+                    if (tid == VisEmpty)
+                    {
+                        rem &= ~(1u << first);
+                        continue;
+                    }
+                    uint sub = 0;
+                    for (int p = first; p < 4; p++)
+                        if ((rem & (1u << p)) != 0 && ids[p] == tid) sub |= 1u << p;
+                    rem &= ~sub;
+                    DispatchShade(tid, qx, qy, sub, blobU32, ts, tCr, tCg, tCb);
+                }
+            }
+        }
+
+        // Flush completed L1d tile color buffers into row-major linear buffers for FXAA
         for (int ly = 0; ly < th; ly++)
         {
             int srcRow = ly << 5;

@@ -1471,6 +1471,246 @@ func (r *Renderer) rasterizeTriGeneral(
 	}
 }
 
+const visEmpty uint32 = 0xFFFFFFFF
+
+func computeTileMaxZGo(depth *[rbTileSize * rbTileSize]float32, tw, th int) float32 {
+	var maxZ float32
+	for ly := 0; ly < th; ly++ {
+		row := ly << 5
+		for lx := 0; lx < tw; lx++ {
+			if depth[row+lx] > maxZ {
+				maxZ = depth[row+lx]
+			}
+		}
+	}
+	return maxZ
+}
+
+func (r *Renderer) visWriteQuadGo(
+	tri *ScreenTri, mat *Material, sc *Scene, visID uint32, alphaCut bool,
+	depth *[rbTileSize * rbTileSize]float32, vis *[rbTileSize * rbTileSize]uint32,
+	tileX0, tileY0, qx, qy int32,
+	b00, b10, b20, b01, b11, b21, b02, b12, b22, b03, b13, b23 float32,
+	mask uint32, useAniso bool, unfilled *int,
+) {
+	sz0, sz1, sz2 := tri.SZ[0], tri.SZ[1], tri.SZ[2]
+	ly := int(qy - tileY0)
+	lx := int(qx - tileX0)
+	p0 := (ly << 5) + lx
+	p1 := p0 + 1
+	p2 := p0 + rbTileSize
+	p3 := p2 + 1
+	qpidx := [4]int{p0, p1, p2, p3}
+	qb0 := [4]float32{b00, b01, b02, b03}
+	qb1 := [4]float32{b10, b11, b12, b13}
+	qb2 := [4]float32{b20, b21, b22, b23}
+	var qz [4]float32
+	var survive uint32
+	for p := 0; p < 4; p++ {
+		if (mask & (1 << p)) == 0 {
+			continue
+		}
+		z := qb0[p]*sz0 + qb1[p]*sz1 + qb2[p]*sz2
+		if z >= 0.0 && z <= 1.0 && z < depth[qpidx[p]] {
+			qz[p] = z
+			survive |= 1 << p
+		}
+	}
+	if survive == 0 {
+		return
+	}
+	if alphaCut {
+		if mat.AlbedoTex < 0 {
+			if mat.BaseColor[3] < 0.5 {
+				return
+			}
+		} else {
+			iw0, iw1, iw2 := tri.InvW[0], tri.InvW[1], tri.InvW[2]
+			u0, u1, u2 := tri.Uow[0], tri.Uow[1], tri.Uow[2]
+			v0, v1, v2 := tri.Vow[0], tri.Vow[1], tri.Vow[2]
+			var qu, qv [4]float32
+			for p := 0; p < 4; p++ {
+				iw := qb0[p]*iw0 + qb1[p]*iw1 + qb2[p]*iw2
+				var pw float32
+				if iw > 1e-8 {
+					pw = 1.0 / iw
+				}
+				qu[p] = (qb0[p]*u0 + qb1[p]*u1 + qb2[p]*u2) * pw
+				qv[p] = (qb0[p]*v0 + qb1[p]*v1 + qb2[p]*v2) * pw
+			}
+			atex := &sc.Textures[mat.AlbedoTex]
+			ap := computeAnisoParams(atex, qu[1]-qu[0], qv[1]-qv[0], qu[2]-qu[0], qv[2]-qv[0], useAniso)
+			baseA := mat.BaseColor[3]
+			for p := 0; p < 4; p++ {
+				if (survive & (1 << p)) == 0 {
+					continue
+				}
+				_, _, _, sa := sampleTextureAniso(atex, ap, qu[p], qv[p])
+				if baseA*sa < 0.5 {
+					survive &^= 1 << p
+				}
+			}
+		}
+	}
+	for p := 0; p < 4; p++ {
+		if (survive & (1 << p)) == 0 {
+			continue
+		}
+		pidx := qpidx[p]
+		if *unfilled != 0 && depth[pidx] == 1.0 {
+			*unfilled--
+		}
+		depth[pidx] = qz[p]
+		vis[pidx] = visID
+	}
+}
+
+func (r *Renderer) shadeVisQuadGo(
+	tri *ScreenTri, mat *Material, sc *Scene,
+	qx, qy int32, mask uint32,
+	useAniso, useNorm bool,
+) {
+	sx0, sy0 := tri.SX[0], tri.SY[0]
+	sx1, sy1 := tri.SX[1], tri.SY[1]
+	sx2, sy2 := tri.SX[2], tri.SY[2]
+	invArea := tri.InvArea
+	step0X := (sy1 - sy2) * invArea
+	step0Y := (sx2 - sx1) * invArea
+	step1X := (sy2 - sy0) * invArea
+	step1Y := (sx0 - sx2) * invArea
+	px0 := float32(qx) + 0.5
+	py0 := float32(qy) + 0.5
+	b00 := edgeFn(sx1, sy1, sx2, sy2, px0, py0) * invArea
+	b10 := edgeFn(sx2, sy2, sx0, sy0, px0, py0) * invArea
+	qb0 := [4]float32{b00, b00 + step0X, b00 + step0Y, b00 + step0X + step0Y}
+	qb1 := [4]float32{b10, b10 + step1X, b10 + step1Y, b10 + step1X + step1Y}
+	qb2 := [4]float32{1.0 - qb0[0] - qb1[0], 1.0 - qb0[1] - qb1[1], 1.0 - qb0[2] - qb1[2], 1.0 - qb0[3] - qb1[3]}
+
+	iw0, iw1, iw2 := tri.InvW[0], tri.InvW[1], tri.InvW[2]
+	u0, u1, u2 := tri.Uow[0], tri.Uow[1], tri.Uow[2]
+	v0, v1, v2 := tri.Vow[0], tri.Vow[1], tri.Vow[2]
+	var qu, qv, qw [4]float32
+	for p := 0; p < 4; p++ {
+		iw := qb0[p]*iw0 + qb1[p]*iw1 + qb2[p]*iw2
+		var pw float32
+		if iw > 1e-8 {
+			pw = 1.0 / iw
+		}
+		qw[p] = pw
+		qu[p] = (qb0[p]*u0 + qb1[p]*u1 + qb2[p]*u2) * pw
+		qv[p] = (qb0[p]*v0 + qb1[p]*v1 + qb2[p]*v2) * pw
+	}
+
+	hasAlbedo := mat.AlbedoTex >= 0
+	hasNormal := useNorm && mat.NormalTex >= 0
+	hasEmiss := mat.EmissiveTex >= 0
+	var ap AnisoParams
+	if hasAlbedo {
+		ap = computeAnisoParams(&sc.Textures[mat.AlbedoTex], qu[1]-qu[0], qv[1]-qv[0], qu[2]-qu[0], qv[2]-qv[0], useAniso)
+	} else if hasNormal {
+		ap = computeAnisoParams(&sc.Textures[mat.NormalTex], qu[1]-qu[0], qv[1]-qv[0], qu[2]-qu[0], qv[2]-qv[0], useAniso)
+	}
+
+	w := int(r.Width)
+	cr := r.ColorR
+	cg := r.ColorG
+	cb := r.ColorB
+	camX, camY, camZ := r.curCamPos.X, r.curCamPos.Y, r.curCamPos.Z
+	lights := r.Lights[:r.LightCount]
+	wx0, wx1, wx2 := tri.WXow[0], tri.WXow[1], tri.WXow[2]
+	wy0, wy1, wy2 := tri.WYow[0], tri.WYow[1], tri.WYow[2]
+	wz0, wz1, wz2 := tri.WZow[0], tri.WZow[1], tri.WZow[2]
+	nx0, nx1, nx2 := tri.NXow[0], tri.NXow[1], tri.NXow[2]
+	ny0, ny1, ny2 := tri.NYow[0], tri.NYow[1], tri.NYow[2]
+	nz0, nz1, nz2 := tri.NZow[0], tri.NZow[1], tri.NZow[2]
+	tx0, tx1, tx2 := tri.TXow[0], tri.TXow[1], tri.TXow[2]
+	ty0, ty1, ty2 := tri.TYow[0], tri.TYow[1], tri.TYow[2]
+	tz0, tz1, tz2 := tri.TZow[0], tri.TZow[1], tri.TZow[2]
+	tanW := tri.TanW
+
+	for p := 0; p < 4; p++ {
+		if (mask & (1 << p)) == 0 {
+			continue
+		}
+		pb0, pb1, pb2, pw := qb0[p], qb1[p], qb2[p], qw[p]
+		pu, pv := qu[p], qv[p]
+		ar, ag, ab := mat.BaseColor[0], mat.BaseColor[1], mat.BaseColor[2]
+		if hasAlbedo {
+			sr, sg, sb, _ := sampleTextureAniso(&sc.Textures[mat.AlbedoTex], ap, pu, pv)
+			ar *= sr; ag *= sg; ab *= sb
+		}
+		lr, lg, lb := ar*ar, ag*ag, ab*ab
+		wpx := (pb0*wx0 + pb1*wx1 + pb2*wx2) * pw
+		wpy := (pb0*wy0 + pb1*wy1 + pb2*wy2) * pw
+		wpz := (pb0*wz0 + pb1*wz1 + pb2*wz2) * pw
+		nx := (pb0*nx0 + pb1*nx1 + pb2*nx2) * pw
+		ny := (pb0*ny0 + pb1*ny1 + pb2*ny2) * pw
+		nz := (pb0*nz0 + pb1*nz1 + pb2*nz2) * pw
+		nlen2 := nx*nx + ny*ny + nz*nz
+		if nlen2 > 1e-12 {
+			inv := fastRsqrt(nlen2)
+			nx *= inv; ny *= inv; nz *= inv
+		} else {
+			nx, ny, nz = 0, 1, 0
+		}
+		if hasNormal {
+			ntex := &sc.Textures[mat.NormalTex]
+			nmip := int(ap.MipIdx)
+			if nmip >= int(ntex.MipCount) {
+				nmip = int(ntex.MipCount) - 1
+			}
+			nr, ng, nb, _ := sampleMipBilinearGeneral(&ntex.Mips[nmip], pu, pv)
+			tnx, tny, tnz := nr*2.0-1.0, ng*2.0-1.0, nb*2.0-1.0
+			tx := (pb0*tx0 + pb1*tx1 + pb2*tx2) * pw
+			ty := (pb0*ty0 + pb1*ty1 + pb2*ty2) * pw
+			tz := (pb0*tz0 + pb1*tz1 + pb2*tz2) * pw
+			ndt := nx*tx + ny*ty + nz*tz
+			tx -= ndt * nx; ty -= ndt * ny; tz -= ndt * nz
+			tlen2 := tx*tx + ty*ty + tz*tz
+			if tlen2 > 1e-12 {
+				inv := fastRsqrt(tlen2)
+				tx *= inv; ty *= inv; tz *= inv
+			} else {
+				tx, ty, tz = 0, 1, 0
+			}
+			bx := (ny*tz - nz*ty) * tanW
+			by := (nz*tx - nx*tz) * tanW
+			bz := (nx*ty - ny*tx) * tanW
+			pnx := tx*tnx + bx*tny + nx*tnz
+			pny := ty*tnx + by*tny + ny*tnz
+			pnz := tz*tnx + bz*tny + nz*tnz
+			plen2 := pnx*pnx + pny*pny + pnz*pnz
+			if plen2 > 1e-12 {
+				inv := fastRsqrt(plen2)
+				nx, ny, nz = pnx*inv, pny*inv, pnz*inv
+			} else {
+				nx, ny, nz = 0, 1, 0
+			}
+		}
+		hemi := ny*0.5 + 0.5
+		outR := lr * (0.14*hemi + 0.10)
+		outG := lg * (0.15*hemi + 0.11)
+		outB := lb * (0.16*hemi + 0.14)
+		vx, vy, vz := camX-wpx, camY-wpy, camZ-wpz
+		vlen2 := vx*vx + vy*vy + vz*vz
+		if vlen2 > 1e-12 {
+			inv := fastRsqrt(vlen2)
+			vx *= inv; vy *= inv; vz *= inv
+		} else {
+			vx, vy, vz = 0, 1, 0
+		}
+		for li := range lights {
+			outR, outG, outB = shadeOneLight(lights[li], lr, lg, lb, wpx, wpy, wpz, nx, ny, nz, vx, vy, vz, outR, outG, outB)
+		}
+		if hasEmiss {
+			esr, esg, esb, _ := sampleMipBilinearGeneral(&sc.Textures[mat.EmissiveTex].Mips[0], pu, pv)
+			outR += esr * esr; outG += esg * esg; outB += esb * esb
+		}
+		pidx := (int(qy)+(p>>1))*w + (int(qx) + (p & 1))
+		cr[pidx] = outR; cg[pidx] = outG; cb[pidx] = outB
+	}
+}
+
 func (r *Renderer) rasterizeTileJob(tileIdx uint32) {
 	tx := tileIdx % r.TilesX
 	ty := tileIdx / r.TilesX
@@ -1478,12 +1718,29 @@ func (r *Renderer) rasterizeTileJob(tileIdx uint32) {
 	tileY0 := int32(ty * rbTileSize)
 	tileX1 := minI32(int32(r.Width)-1, tileX0+rbTileSize-1)
 	tileY1 := minI32(int32(r.Height)-1, tileY0+rbTileSize-1)
+	tw := int(tileX1 - tileX0 + 1)
+	th := int(tileY1 - tileY0 + 1)
 
 	passFlags := r.curPassFlags
 	useAniso := (passFlags & rbPassAniso) != 0
 	useNorm := (passFlags & rbPassNormalMap) != 0
 	useAlpha := (passFlags & rbPassAlpha) != 0
 	sc := r.curScene
+
+	// 8 KB L1d-resident stack Visibility Buffer
+	var tDepth [rbTileSize * rbTileSize]float32
+	var tVis [rbTileSize * rbTileSize]uint32
+	for ly := 0; ly < th; ly++ {
+		row := ly << 5
+		for lx := 0; lx < tw; lx++ {
+			tDepth[row+lx] = 1.0
+			tVis[row+lx] = visEmpty
+		}
+	}
+
+	unfilled := tw * th
+	var tileMaxZ float32 = 1.0
+	trisSinceHiZ := 0
 
 	for ci := uint32(0); ci < r.ChunkCount; ci++ {
 		ch := &r.Chunks[ci]
@@ -1492,7 +1749,14 @@ func (r *Renderer) rasterizeTileJob(tileIdx uint32) {
 			node := &ch.Nodes[nodeIdx]
 			cnt := node.Count
 			for k := int32(0); k < cnt; k++ {
-				tri := &ch.Tris[node.Indices[k]]
+				localIdx := node.Indices[k]
+				tri := &ch.Tris[localIdx]
+				if tileMaxZ < 1.0 {
+					minZ := minF32(tri.SZ[0], minF32(tri.SZ[1], tri.SZ[2]))
+					if minZ >= tileMaxZ {
+						continue
+					}
+				}
 				x0 := maxI32(tileX0, tri.MinX) &^ 1
 				y0 := maxI32(tileY0, tri.MinY) &^ 1
 				x1 := minI32(tileX1, tri.MaxX)
@@ -1502,35 +1766,181 @@ func (r *Renderer) rasterizeTileJob(tileIdx uint32) {
 				}
 
 				mat := &sc.Materials[tri.MaterialIndex]
-				hasAlbedo := mat.AlbedoTex >= 0
-				hasNormal := useNorm && mat.NormalTex >= 0
 				alphaCut := useAlpha && (mat.Flags&rbMatAlphaCutout) != 0
-				hasEmiss := mat.EmissiveTex >= 0
-
 				sx0, sy0 := tri.SX[0], tri.SY[0]
 				sx1, sy1 := tri.SX[1], tri.SY[1]
 				sx2, sy2 := tri.SX[2], tri.SY[2]
 				invArea := tri.InvArea
-
 				step0X := (sy1 - sy2) * invArea
 				step0Y := (sx2 - sx1) * invArea
 				step1X := (sy2 - sy0) * invArea
 				step1Y := (sx0 - sx2) * invArea
-
 				px0 := float32(x0) + 0.5
 				py0 := float32(y0) + 0.5
 				rowB0 := edgeFn(sx1, sy1, sx2, sy2, px0, py0) * invArea
 				rowB1 := edgeFn(sx2, sy2, sx0, sy0, px0, py0) * invArea
+				visID := (ci << 24) | uint32(localIdx)
 
-				r.rasterizeTriImpl(
-					tri, mat,
-					hasAlbedo, hasNormal, alphaCut, hasEmiss,
-					x0, y0, x1, y1,
-					rowB0, rowB1, step0X, step0Y, step1X, step1Y,
-					useAniso,
-				)
+				if (x1-x0) >= 7 && (y1-y0) >= 7 {
+					blockRowB0, blockRowB1 := rowB0, rowB1
+					for by := y0; by <= y1; by += 8 {
+						byEnd := minI32(by+7, y1)
+						dy := float32(byEnd - by)
+						blkB0, blkB1 := blockRowB0, blockRowB1
+						for bx := x0; bx <= x1; bx += 8 {
+							bxEnd := minI32(bx+7, x1)
+							dx := float32(bxEnd - bx)
+							c00_0, c00_1 := blkB0, blkB1
+							c00_2 := 1.0 - c00_0 - c00_1
+							c10_0, c10_1 := blkB0+step0X*dx, blkB1+step1X*dx
+							c10_2 := 1.0 - c10_0 - c10_1
+							c01_0, c01_1 := blkB0+step0Y*dy, blkB1+step1Y*dy
+							c01_2 := 1.0 - c01_0 - c01_1
+							c11_0, c11_1 := c10_0+step0Y*dy, c10_1+step1Y*dy
+							c11_2 := 1.0 - c11_0 - c11_1
+							if (c00_0 < 0 && c10_0 < 0 && c01_0 < 0 && c11_0 < 0) ||
+								(c00_1 < 0 && c10_1 < 0 && c01_1 < 0 && c11_1 < 0) ||
+								(c00_2 < 0 && c10_2 < 0 && c01_2 < 0 && c11_2 < 0) {
+								blkB0 += step0X * 8; blkB1 += step1X * 8; continue
+							}
+							trivialIn := (c00_0 >= 0 && c10_0 >= 0 && c01_0 >= 0 && c11_0 >= 0) &&
+								(c00_1 >= 0 && c10_1 >= 0 && c01_1 >= 0 && c11_1 >= 0) &&
+								(c00_2 >= 0 && c10_2 >= 0 && c01_2 >= 0 && c11_2 >= 0)
+							rb0, rb1 := blkB0, blkB1
+							for qy := by; qy <= byEnd; qy += 2 {
+								yMask := uint32(0x3)
+								if qy+1 <= byEnd {
+									yMask = 0xF
+								}
+								b0Cur, b1Cur := rb0, rb1
+								for qx := bx; qx <= bxEnd; qx += 2 {
+									xMask := uint32(0x5)
+									if qx+1 <= bxEnd {
+										xMask = 0xF
+									}
+									b00, b10, b20 := b0Cur, b1Cur, 1.0-b0Cur-b1Cur
+									b01, b11, b21 := b0Cur+step0X, b1Cur+step1X, 1.0-(b0Cur+step0X)-(b1Cur+step1X)
+									b02, b12, b22 := b0Cur+step0Y, b1Cur+step1Y, 1.0-(b0Cur+step0Y)-(b1Cur+step1Y)
+									b03, b13, b23 := b01+step0Y, b11+step1Y, 1.0-(b01+step0Y)-(b11+step1Y)
+									mask := xMask & yMask
+									if !trivialIn {
+										var cov uint32
+										if b00 >= 0 && b10 >= 0 && b20 >= 0 { cov |= 1 }
+										if b01 >= 0 && b11 >= 0 && b21 >= 0 { cov |= 2 }
+										if b02 >= 0 && b12 >= 0 && b22 >= 0 { cov |= 4 }
+										if b03 >= 0 && b13 >= 0 && b23 >= 0 { cov |= 8 }
+										mask &= cov
+									}
+									if mask != 0 {
+										r.visWriteQuadGo(tri, mat, sc, visID, alphaCut, &tDepth, &tVis, tileX0, tileY0, qx, qy, b00, b10, b20, b01, b11, b21, b02, b12, b22, b03, b13, b23, mask, useAniso, &unfilled)
+									}
+									b0Cur += step0X * 2; b1Cur += step1X * 2
+								}
+								rb0 += step0Y * 2; rb1 += step1Y * 2
+							}
+							blkB0 += step0X * 8; blkB1 += step1X * 8
+						}
+						blockRowB0 += step0Y * 8; blockRowB1 += step1Y * 8
+					}
+				} else {
+					for qy := y0; qy <= y1; qy += 2 {
+						yMask := uint32(0x3)
+						if qy+1 <= y1 {
+							yMask = 0xF
+						}
+						b0Cur, b1Cur := rowB0, rowB1
+						for qx := x0; qx <= x1; qx += 2 {
+							xMask := uint32(0x5)
+							if qx+1 <= x1 {
+								xMask = 0xF
+							}
+							b00, b10, b20 := b0Cur, b1Cur, 1.0-b0Cur-b1Cur
+							b01, b11, b21 := b0Cur+step0X, b1Cur+step1X, 1.0-(b0Cur+step0X)-(b1Cur+step1X)
+							b02, b12, b22 := b0Cur+step0Y, b1Cur+step1Y, 1.0-(b0Cur+step0Y)-(b1Cur+step1Y)
+							b03, b13, b23 := b01+step0Y, b11+step1Y, 1.0-(b01+step0Y)-(b11+step1Y)
+							var cov uint32
+							if b00 >= 0 && b10 >= 0 && b20 >= 0 { cov |= 1 }
+							if b01 >= 0 && b11 >= 0 && b21 >= 0 { cov |= 2 }
+							if b02 >= 0 && b12 >= 0 && b22 >= 0 { cov |= 4 }
+							if b03 >= 0 && b13 >= 0 && b23 >= 0 { cov |= 8 }
+							mask := xMask & yMask & cov
+							if mask != 0 {
+								r.visWriteQuadGo(tri, mat, sc, visID, alphaCut, &tDepth, &tVis, tileX0, tileY0, qx, qy, b00, b10, b20, b01, b11, b21, b02, b12, b22, b03, b13, b23, mask, useAniso, &unfilled)
+							}
+							b0Cur += step0X * 2; b1Cur += step1X * 2
+						}
+						rowB0 += step0Y * 2; rowB1 += step1Y * 2
+					}
+				}
+				if unfilled == 0 {
+					trisSinceHiZ++
+					if tileMaxZ >= 1.0 || trisSinceHiZ >= 64 {
+						tileMaxZ = computeTileMaxZGo(&tDepth, tw, th)
+						trisSinceHiZ = 0
+					}
+				}
 			}
 			nodeIdx = node.Next
+		}
+	}
+
+	// Phase B: Exact 1.0x Single Shade Pass (sky already cleared in Pass 1!)
+	dispatchShade := func(visID uint32, qx, qy int32, mask uint32) {
+		ci := visID >> 24
+		li := visID & 0x00FFFFFF
+		tri := &r.Chunks[ci].Tris[li]
+		mat := &sc.Materials[tri.MaterialIndex]
+		r.shadeVisQuadImpl(tri, mat, sc, qx, qy, mask, useAniso, useNorm)
+	}
+	for ly := 0; ly < th; ly += 2 {
+		yMask := uint32(0x3)
+		if ly+1 < th {
+			yMask = 0xF
+		}
+		qy := tileY0 + int32(ly)
+		row0 := ly << 5
+		row1 := (ly + 1) << 5
+		for lx := 0; lx < tw; lx += 2 {
+			xMask := uint32(0x5)
+			if lx+1 < tw {
+				xMask = 0xF
+			}
+			valid := xMask & yMask
+			qx := tileX0 + int32(lx)
+			id0 := tVis[row0+lx]
+			id1 := visEmpty
+			if (valid & 2) != 0 { id1 = tVis[row0+lx+1] }
+			id2 := visEmpty
+			if (valid & 4) != 0 { id2 = tVis[row1+lx] }
+			id3 := visEmpty
+			if (valid & 8) != 0 { id3 = tVis[row1+lx+1] }
+			if (id0 & id1 & id2 & id3) == visEmpty {
+				continue
+			}
+			if id0 != visEmpty && ((valid&2) == 0 || id1 == id0) && ((valid&4) == 0 || id2 == id0) && ((valid&8) == 0 || id3 == id0) {
+				dispatchShade(id0, qx, qy, valid)
+				continue
+			}
+			ids := [4]uint32{id0, id1, id2, id3}
+			rem := valid
+			for p := 0; p < 4; p++ {
+				if (rem & (1 << p)) == 0 {
+					continue
+				}
+				tid := ids[p]
+				if tid == visEmpty {
+					rem &^= 1 << p
+					continue
+				}
+				sub := uint32(1 << p)
+				for q := p + 1; q < 4; q++ {
+					if (rem&(1<<q)) != 0 && ids[q] == tid {
+						sub |= 1 << q
+					}
+				}
+				rem &^= sub
+				dispatchShade(tid, qx, qy, sub)
+			}
 		}
 	}
 }

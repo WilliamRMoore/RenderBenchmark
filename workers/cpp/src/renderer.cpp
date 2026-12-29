@@ -273,6 +273,7 @@ static inline bool setup_screen_tri(
     if (min_x > max_x || min_y > max_y) return false;
 
     out->inv_area       = 1.0f / area2;
+    out->min_z          = rb_minf(sz[0], rb_minf(sz[1], sz[2]));
     out->material_index = mat_idx;
     out->min_x = min_x;
     out->max_x = max_x;
@@ -504,6 +505,7 @@ static void geom_bin_chunk_job(uint32_t chunk_idx, void* vctx) {
                 st.min_y          = min_y;
                 st.max_y          = max_y;
                 st.inv_area       = 1.0f / area2;
+                st.min_z          = rb_minf(st.sz[0], rb_minf(st.sz[1], st.sz[2]));
                 st.material_index = mesh.material_index;
 
                 const uint32_t local_idx = chunk.tri_count++;
@@ -1259,6 +1261,451 @@ static void rasterize_tri_sse(
 }
 #endif
 
+#if defined(RB_HAS_SSE)
+static constexpr uint32_t RB_VIS_EMPTY = 0xFFFFFFFFu;
+
+static inline float compute_tile_max_z(const float* __restrict depth, uint32_t tw, uint32_t th) {
+    float max_z = 0.0f;
+#if defined(RB_HAS_AVX2)
+    if (tw == RB_TILE_SIZE) {
+        __m256 v_max = _mm256_setzero_ps();
+        for (uint32_t ly = 0; ly < th; ++ly) {
+            const float* row = depth + (static_cast<size_t>(ly) << 5);
+            v_max = _mm256_max_ps(v_max, _mm256_load_ps(row));
+            v_max = _mm256_max_ps(v_max, _mm256_load_ps(row + 8));
+            v_max = _mm256_max_ps(v_max, _mm256_load_ps(row + 16));
+            v_max = _mm256_max_ps(v_max, _mm256_load_ps(row + 24));
+        }
+        alignas(32) float tmp[8];
+        _mm256_store_ps(tmp, v_max);
+        for (int i = 0; i < 8; ++i) max_z = rb_maxf(max_z, tmp[i]);
+        return max_z;
+    }
+#endif
+    for (uint32_t ly = 0; ly < th; ++ly) {
+        const size_t row = static_cast<size_t>(ly) << 5;
+        for (uint32_t lx = 0; lx < tw; ++lx) {
+            max_z = rb_maxf(max_z, depth[row + lx]);
+        }
+    }
+    return max_z;
+}
+
+template <bool HasAlbedo, bool AlphaCut>
+static inline void vis_write_tri_sse(
+    const ScreenTri&     tri,
+    const Material&      mat,
+    const Scene*         scene,
+    uint32_t             vis_id,
+    float* __restrict    depth,
+    uint32_t* __restrict vis,
+    int32_t              tile_x0,
+    int32_t              tile_y0,
+    int32_t              x0,
+    int32_t              y0,
+    int32_t              x1,
+    int32_t              y1,
+    float                row_b0,
+    float                row_b1,
+    float                step0_x,
+    float                step0_y,
+    float                step1_x,
+    float                step1_y,
+    bool                 use_aniso,
+    uint32_t&            unfilled) {
+    if constexpr (AlphaCut && !HasAlbedo) {
+        if (mat.base_color[3] < 0.5f) return;
+    }
+
+    const __m128 v_step0_off = _mm_set_ps(step0_x + step0_y, step0_y, step0_x, 0.0f);
+    const __m128 v_step1_off = _mm_set_ps(step1_x + step1_y, step1_y, step1_x, 0.0f);
+    const __m128 v_one       = _mm_set1_ps(1.0f);
+    const __m128 v_zero      = _mm_setzero_ps();
+    const __m128 v_sz0 = _mm_set1_ps(tri.sz[0]), v_sz1 = _mm_set1_ps(tri.sz[1]), v_sz2 = _mm_set1_ps(tri.sz[2]);
+
+    const auto write_quad_opaque = [&](int32_t qx, int32_t qy, const __m128 vb0, const __m128 vb1, const __m128 vb2, uint32_t mask) {
+        const __m128 vz = simd4_fmadd_ps(vb0, v_sz0, simd4_fmadd_ps(vb1, v_sz1, _mm_mul_ps(vb2, v_sz2)));
+        alignas(16) float qz[4];
+        _mm_store_ps(qz, vz);
+        while (mask) {
+            const int p = __builtin_ctz(mask);
+            mask &= mask - 1u;
+            const int32_t px = (qx - tile_x0) + (p & 1);
+            const int32_t py = (qy - tile_y0) + (p >> 1);
+            const size_t pidx = (static_cast<size_t>(py) << 5) | static_cast<size_t>(px);
+            const float z = qz[p];
+            if (z < depth[pidx] && z >= 0.0f && z <= 1.0f) {
+                if (unfilled && depth[pidx] == 1.0f) --unfilled;
+                depth[pidx] = z;
+                vis[pidx]   = vis_id;
+            }
+        }
+    };
+
+    const auto write_quad_alpha = [&](int32_t qx, int32_t qy, const __m128 vb0, const __m128 vb1, const __m128 vb2, uint32_t mask) {
+        const __m128 vz = simd4_fmadd_ps(vb0, v_sz0, simd4_fmadd_ps(vb1, v_sz1, _mm_mul_ps(vb2, v_sz2)));
+        alignas(16) float qz[4];
+        _mm_store_ps(qz, vz);
+        size_t qpidx[4] = {};
+        uint32_t survive = 0u;
+        for (int p = 0; p < 4; ++p) {
+            if ((mask & (1u << p)) == 0u) continue;
+            const int32_t px = (qx - tile_x0) + (p & 1);
+            const int32_t py = (qy - tile_y0) + (p >> 1);
+            const size_t pidx = (static_cast<size_t>(py) << 5) | static_cast<size_t>(px);
+            if (qz[p] < depth[pidx] && qz[p] >= 0.0f && qz[p] <= 1.0f) {
+                qpidx[p] = pidx;
+                survive |= (1u << p);
+            }
+        }
+        if (!survive) return;
+        const __m128 v_iw0 = _mm_set1_ps(tri.inv_w[0]), v_iw1 = _mm_set1_ps(tri.inv_w[1]), v_iw2 = _mm_set1_ps(tri.inv_w[2]);
+        const __m128 v_u0  = _mm_set1_ps(tri.u_ow[0]),  v_u1  = _mm_set1_ps(tri.u_ow[1]),  v_u2  = _mm_set1_ps(tri.u_ow[2]);
+        const __m128 v_v0  = _mm_set1_ps(tri.v_ow[0]),  v_v1  = _mm_set1_ps(tri.v_ow[1]),  v_v2  = _mm_set1_ps(tri.v_ow[2]);
+        const __m128 v_eps_w = _mm_set1_ps(1e-8f);
+        const __m128 viw = simd4_fmadd_ps(vb0, v_iw0, simd4_fmadd_ps(vb1, v_iw1, _mm_mul_ps(vb2, v_iw2)));
+        const __m128 v_valid_w = _mm_cmpgt_ps(viw, v_eps_w);
+        const __m128 viw_c = _mm_max_ps(viw, v_eps_w);
+        const __m128 rcp_w = _mm_rcp_ps(viw_c);
+        const __m128 vw = _mm_and_ps(v_valid_w, _mm_mul_ps(rcp_w, _mm_sub_ps(_mm_set1_ps(2.0f), _mm_mul_ps(viw_c, rcp_w))));
+        const __m128 vu = _mm_mul_ps(simd4_fmadd_ps(vb0, v_u0, simd4_fmadd_ps(vb1, v_u1, _mm_mul_ps(vb2, v_u2))), vw);
+        const __m128 vv = _mm_mul_ps(simd4_fmadd_ps(vb0, v_v0, simd4_fmadd_ps(vb1, v_v1, _mm_mul_ps(vb2, v_v2))), vw);
+        alignas(16) float qu[4], qv[4];
+        _mm_store_ps(qu, vu);
+        _mm_store_ps(qv, vv);
+        const Texture& atex = scene->textures[mat.albedo_tex];
+        const AnisoParams quad_ap = compute_aniso_params(atex, qu[1] - qu[0], qv[1] - qv[0], qu[2] - qu[0], qv[2] - qv[0], use_aniso);
+        const float base_a = mat.base_color[3];
+        while (survive) {
+            const int p = __builtin_ctz(survive);
+            survive &= survive - 1u;
+            const TexSample s = sample_texture_aniso_fast(atex, quad_ap, qu[p], qv[p]);
+            if ((base_a * s.a) < 0.5f) continue;
+            const size_t pidx = qpidx[p];
+            if (unfilled && depth[pidx] == 1.0f) --unfilled;
+            depth[pidx] = qz[p];
+            vis[pidx]   = vis_id;
+        }
+    };
+
+    const auto process_quad = [&](int32_t qx, int32_t qy, float b0_cur, float b1_cur, uint32_t bound_mask, bool trivial_in) {
+        const __m128 vb0 = _mm_add_ps(_mm_set1_ps(b0_cur), v_step0_off);
+        const __m128 vb1 = _mm_add_ps(_mm_set1_ps(b1_cur), v_step1_off);
+        const __m128 vb2 = _mm_sub_ps(_mm_sub_ps(v_one, vb0), vb1);
+        uint32_t mask = bound_mask;
+        if (!trivial_in) {
+            const __m128 v_in = _mm_and_ps(
+                _mm_cmpge_ps(vb0, v_zero),
+                _mm_and_ps(_mm_cmpge_ps(vb1, v_zero), _mm_cmpge_ps(vb2, v_zero)));
+            mask &= static_cast<uint32_t>(_mm_movemask_ps(v_in));
+            if (mask == 0u) return;
+        }
+        if constexpr (AlphaCut && HasAlbedo) {
+            write_quad_alpha(qx, qy, vb0, vb1, vb2, mask);
+        } else {
+            write_quad_opaque(qx, qy, vb0, vb1, vb2, mask);
+        }
+    };
+
+    /* Hierarchical 8x8 block accept/reject for triangles covering at least 8x8 px */
+    if ((x1 - x0) >= 7 && (y1 - y0) >= 7) {
+        float block_row_b0 = row_b0;
+        float block_row_b1 = row_b1;
+        for (int32_t by = y0; by <= y1; by += 8) {
+            const int32_t by_end = rb_mini(by + 7, y1);
+            const float dy = static_cast<float>(by_end - by);
+            float blk_b0 = block_row_b0;
+            float blk_b1 = block_row_b1;
+            for (int32_t bx = x0; bx <= x1; bx += 8) {
+                const int32_t bx_end = rb_mini(bx + 7, x1);
+                const float dx = static_cast<float>(bx_end - bx);
+
+                const float c00_0 = blk_b0, c00_1 = blk_b1, c00_2 = 1.0f - c00_0 - c00_1;
+                const float c10_0 = blk_b0 + step0_x * dx, c10_1 = blk_b1 + step1_x * dx, c10_2 = 1.0f - c10_0 - c10_1;
+                const float c01_0 = blk_b0 + step0_y * dy, c01_1 = blk_b1 + step1_y * dy, c01_2 = 1.0f - c01_0 - c01_1;
+                const float c11_0 = c10_0 + step0_y * dy, c11_1 = c10_1 + step1_y * dy, c11_2 = 1.0f - c11_0 - c11_1;
+
+                /* Trivial reject: all 4 corners outside any single edge */
+                if ((c00_0 < 0.0f && c10_0 < 0.0f && c01_0 < 0.0f && c11_0 < 0.0f) ||
+                    (c00_1 < 0.0f && c10_1 < 0.0f && c01_1 < 0.0f && c11_1 < 0.0f) ||
+                    (c00_2 < 0.0f && c10_2 < 0.0f && c01_2 < 0.0f && c11_2 < 0.0f)) {
+                    blk_b0 += step0_x * 8.0f;
+                    blk_b1 += step1_x * 8.0f;
+                    continue;
+                }
+
+                const bool trivial_in =
+                    (c00_0 >= 0.0f && c10_0 >= 0.0f && c01_0 >= 0.0f && c11_0 >= 0.0f) &&
+                    (c00_1 >= 0.0f && c10_1 >= 0.0f && c01_1 >= 0.0f && c11_1 >= 0.0f) &&
+                    (c00_2 >= 0.0f && c10_2 >= 0.0f && c01_2 >= 0.0f && c11_2 >= 0.0f);
+
+                float rb0 = blk_b0, rb1 = blk_b1;
+                for (int32_t qy = by; qy <= by_end; qy += 2) {
+                    const uint32_t y_mask = (qy + 1 <= by_end) ? 0xFu : 0x3u;
+                    float b0_cur = rb0, b1_cur = rb1;
+                    for (int32_t qx = bx; qx <= bx_end; qx += 2) {
+                        const uint32_t x_mask = (qx + 1 <= bx_end) ? 0xFu : 0x5u;
+                        process_quad(qx, qy, b0_cur, b1_cur, x_mask & y_mask, trivial_in);
+                        b0_cur += step0_x * 2.0f;
+                        b1_cur += step1_x * 2.0f;
+                    }
+                    rb0 += step0_y * 2.0f;
+                    rb1 += step1_y * 2.0f;
+                }
+
+                blk_b0 += step0_x * 8.0f;
+                blk_b1 += step1_x * 8.0f;
+            }
+            block_row_b0 += step0_y * 8.0f;
+            block_row_b1 += step1_y * 8.0f;
+        }
+        return;
+    }
+
+    for (int32_t qy = y0; qy <= y1; qy += 2) {
+        const uint32_t y_mask = (qy + 1 <= y1) ? 0xFu : 0x3u;
+        float b0_cur = row_b0, b1_cur = row_b1;
+        for (int32_t qx = x0; qx <= x1; qx += 2) {
+            const uint32_t x_mask = (qx + 1 <= x1) ? 0xFu : 0x5u;
+            process_quad(qx, qy, b0_cur, b1_cur, x_mask & y_mask, false);
+            b0_cur += step0_x * 2.0f;
+            b1_cur += step1_x * 2.0f;
+        }
+        row_b0 += step0_y * 2.0f;
+        row_b1 += step1_y * 2.0f;
+    }
+}
+
+template <bool HasAlbedo, bool HasNormal, bool HasEmiss>
+static inline void shade_vis_quad_sse(
+    const ScreenTri& tri,
+    const Material&  mat,
+    const Scene*     scene,
+    const RasterCtx* ctx,
+    int32_t          qx,
+    int32_t          qy,
+    uint32_t         mask,
+    bool             use_aniso,
+    Vec3             cam_pos,
+    uint32_t         fb_w,
+    float* __restrict dst_r,
+    float* __restrict dst_g,
+    float* __restrict dst_b) {
+    const float sx0 = tri.sx[0], sy0 = tri.sy[0];
+    const float sx1 = tri.sx[1], sy1 = tri.sy[1];
+    const float sx2 = tri.sx[2], sy2 = tri.sy[2];
+    const float inv_area = tri.inv_area;
+    const float step0_x = (sy1 - sy2) * inv_area;
+    const float step0_y = (sx2 - sx1) * inv_area;
+    const float step1_x = (sy2 - sy0) * inv_area;
+    const float step1_y = (sx0 - sx2) * inv_area;
+
+    const float px0 = static_cast<float>(qx) + 0.5f;
+    const float py0 = static_cast<float>(qy) + 0.5f;
+    const float b0_0 = edge_fn(sx1, sy1, sx2, sy2, px0, py0) * inv_area;
+    const float b1_0 = edge_fn(sx2, sy2, sx0, sy0, px0, py0) * inv_area;
+
+    const __m128 vb0 = _mm_add_ps(_mm_set1_ps(b0_0), _mm_set_ps(step0_x + step0_y, step0_y, step0_x, 0.0f));
+    const __m128 vb1 = _mm_add_ps(_mm_set1_ps(b1_0), _mm_set_ps(step1_x + step1_y, step1_y, step1_x, 0.0f));
+    const __m128 v_one  = _mm_set1_ps(1.0f);
+    const __m128 v_zero = _mm_setzero_ps();
+    const __m128 vb2 = _mm_sub_ps(_mm_sub_ps(v_one, vb0), vb1);
+
+    const __m128 v_eps_w = _mm_set1_ps(1e-8f);
+    const __m128 v_eps_n = _mm_set1_ps(1e-12f);
+
+    const __m128 v_iw0 = _mm_set1_ps(tri.inv_w[0]), v_iw1 = _mm_set1_ps(tri.inv_w[1]), v_iw2 = _mm_set1_ps(tri.inv_w[2]);
+    const __m128 viw = simd4_fmadd_ps(vb0, v_iw0, simd4_fmadd_ps(vb1, v_iw1, _mm_mul_ps(vb2, v_iw2)));
+    const __m128 v_valid_w = _mm_cmpgt_ps(viw, v_eps_w);
+    const __m128 viw_c = _mm_max_ps(viw, v_eps_w);
+    const __m128 rcp_w = _mm_rcp_ps(viw_c);
+    const __m128 vw = _mm_and_ps(v_valid_w, _mm_mul_ps(rcp_w, _mm_sub_ps(_mm_set1_ps(2.0f), _mm_mul_ps(viw_c, rcp_w))));
+
+    alignas(16) float qu[4], qv[4];
+    AnisoParams quad_ap{};
+    if constexpr (HasAlbedo || HasNormal || HasEmiss) {
+        const __m128 v_u0 = _mm_set1_ps(tri.u_ow[0]), v_u1 = _mm_set1_ps(tri.u_ow[1]), v_u2 = _mm_set1_ps(tri.u_ow[2]);
+        const __m128 v_v0 = _mm_set1_ps(tri.v_ow[0]), v_v1 = _mm_set1_ps(tri.v_ow[1]), v_v2 = _mm_set1_ps(tri.v_ow[2]);
+        _mm_store_ps(qu, _mm_mul_ps(simd4_fmadd_ps(vb0, v_u0, simd4_fmadd_ps(vb1, v_u1, _mm_mul_ps(vb2, v_u2))), vw));
+        _mm_store_ps(qv, _mm_mul_ps(simd4_fmadd_ps(vb0, v_v0, simd4_fmadd_ps(vb1, v_v1, _mm_mul_ps(vb2, v_v2))), vw));
+        if constexpr (HasAlbedo) {
+            quad_ap = compute_aniso_params(scene->textures[mat.albedo_tex], qu[1] - qu[0], qv[1] - qv[0], qu[2] - qu[0], qv[2] - qv[0], use_aniso);
+        } else if constexpr (HasNormal) {
+            quad_ap = compute_aniso_params(scene->textures[mat.normal_tex], qu[1] - qu[0], qv[1] - qv[0], qu[2] - qu[0], qv[2] - qv[0], use_aniso);
+        }
+    }
+
+    alignas(16) float ar[4] = { mat.base_color[0], mat.base_color[0], mat.base_color[0], mat.base_color[0] };
+    alignas(16) float ag[4] = { mat.base_color[1], mat.base_color[1], mat.base_color[1], mat.base_color[1] };
+    alignas(16) float ab[4] = { mat.base_color[2], mat.base_color[2], mat.base_color[2], mat.base_color[2] };
+    if constexpr (HasAlbedo) {
+        const Texture& atex = scene->textures[mat.albedo_tex];
+        for (uint32_t m = mask; m; ) {
+            const int p = __builtin_ctz(m);
+            m &= m - 1u;
+            const TexSample s = sample_texture_aniso_fast(atex, quad_ap, qu[p], qv[p]);
+            ar[p] *= s.r; ag[p] *= s.g; ab[p] *= s.b;
+        }
+    }
+
+    __m128 v_lr = _mm_load_ps(ar); v_lr = _mm_mul_ps(v_lr, v_lr);
+    __m128 v_lg = _mm_load_ps(ag); v_lg = _mm_mul_ps(v_lg, v_lg);
+    __m128 v_lb = _mm_load_ps(ab); v_lb = _mm_mul_ps(v_lb, v_lb);
+
+    const __m128 v_wpx = _mm_mul_ps(simd4_fmadd_ps(vb0, _mm_set1_ps(tri.wx_ow[0]), simd4_fmadd_ps(vb1, _mm_set1_ps(tri.wx_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.wx_ow[2])))), vw);
+    const __m128 v_wpy = _mm_mul_ps(simd4_fmadd_ps(vb0, _mm_set1_ps(tri.wy_ow[0]), simd4_fmadd_ps(vb1, _mm_set1_ps(tri.wy_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.wy_ow[2])))), vw);
+    const __m128 v_wpz = _mm_mul_ps(simd4_fmadd_ps(vb0, _mm_set1_ps(tri.wz_ow[0]), simd4_fmadd_ps(vb1, _mm_set1_ps(tri.wz_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.wz_ow[2])))), vw);
+
+    __m128 v_nx = _mm_mul_ps(simd4_fmadd_ps(vb0, _mm_set1_ps(tri.nx_ow[0]), simd4_fmadd_ps(vb1, _mm_set1_ps(tri.nx_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.nx_ow[2])))), vw);
+    __m128 v_ny = _mm_mul_ps(simd4_fmadd_ps(vb0, _mm_set1_ps(tri.ny_ow[0]), simd4_fmadd_ps(vb1, _mm_set1_ps(tri.ny_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.ny_ow[2])))), vw);
+    __m128 v_nz = _mm_mul_ps(simd4_fmadd_ps(vb0, _mm_set1_ps(tri.nz_ow[0]), simd4_fmadd_ps(vb1, _mm_set1_ps(tri.nz_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.nz_ow[2])))), vw);
+    {
+        const __m128 len2 = simd4_dot3_ps(v_nx, v_ny, v_nz, v_nx, v_ny, v_nz);
+        const __m128 ok   = _mm_cmpgt_ps(len2, v_eps_n);
+        const __m128 inv  = simd4_rsqrt_ps(_mm_max_ps(len2, v_eps_n));
+        v_nx = simd4_select_ps(ok, _mm_mul_ps(v_nx, inv), v_zero);
+        v_ny = simd4_select_ps(ok, _mm_mul_ps(v_ny, inv), v_one);
+        v_nz = simd4_select_ps(ok, _mm_mul_ps(v_nz, inv), v_zero);
+    }
+
+    if constexpr (HasNormal) {
+        const Texture& ntex = scene->textures[mat.normal_tex];
+        const uint32_t nmip = quad_ap.mip_idx < ntex.mip_count ? quad_ap.mip_idx : (ntex.mip_count - 1u);
+        const TextureMip& nmip_ref = ntex.mips[nmip];
+        alignas(16) float tnx_a[4] = {}, tny_a[4] = {}, tnz_a[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        for (uint32_t m = mask; m; ) {
+            const int p = __builtin_ctz(m);
+            m &= m - 1u;
+            const TexSample ns = sample_mip_bilinear(nmip_ref, qu[p], qv[p]);
+            tnx_a[p] = ns.r * 2.0f - 1.0f;
+            tny_a[p] = ns.g * 2.0f - 1.0f;
+            tnz_a[p] = ns.b * 2.0f - 1.0f;
+        }
+        const __m128 v_tnx = _mm_load_ps(tnx_a), v_tny = _mm_load_ps(tny_a), v_tnz = _mm_load_ps(tnz_a);
+        __m128 v_tx = _mm_mul_ps(simd4_fmadd_ps(vb0, _mm_set1_ps(tri.tx_ow[0]), simd4_fmadd_ps(vb1, _mm_set1_ps(tri.tx_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.tx_ow[2])))), vw);
+        __m128 v_ty = _mm_mul_ps(simd4_fmadd_ps(vb0, _mm_set1_ps(tri.ty_ow[0]), simd4_fmadd_ps(vb1, _mm_set1_ps(tri.ty_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.ty_ow[2])))), vw);
+        __m128 v_tz = _mm_mul_ps(simd4_fmadd_ps(vb0, _mm_set1_ps(tri.tz_ow[0]), simd4_fmadd_ps(vb1, _mm_set1_ps(tri.tz_ow[1]), _mm_mul_ps(vb2, _mm_set1_ps(tri.tz_ow[2])))), vw);
+        const __m128 ndt = simd4_dot3_ps(v_nx, v_ny, v_nz, v_tx, v_ty, v_tz);
+        v_tx = simd4_fmadd_ps(_mm_sub_ps(v_zero, ndt), v_nx, v_tx);
+        v_ty = simd4_fmadd_ps(_mm_sub_ps(v_zero, ndt), v_ny, v_ty);
+        v_tz = simd4_fmadd_ps(_mm_sub_ps(v_zero, ndt), v_nz, v_tz);
+        {
+            const __m128 len2 = simd4_dot3_ps(v_tx, v_ty, v_tz, v_tx, v_ty, v_tz);
+            const __m128 ok   = _mm_cmpgt_ps(len2, v_eps_n);
+            const __m128 inv  = simd4_rsqrt_ps(_mm_max_ps(len2, v_eps_n));
+            v_tx = simd4_select_ps(ok, _mm_mul_ps(v_tx, inv), v_zero);
+            v_ty = simd4_select_ps(ok, _mm_mul_ps(v_ty, inv), v_one);
+            v_tz = simd4_select_ps(ok, _mm_mul_ps(v_tz, inv), v_zero);
+        }
+        const __m128 v_tan_w = _mm_set1_ps(tri.tan_w);
+        const __m128 v_bx = _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(v_ny, v_tz), _mm_mul_ps(v_nz, v_ty)), v_tan_w);
+        const __m128 v_by = _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(v_nz, v_tx), _mm_mul_ps(v_nx, v_tz)), v_tan_w);
+        const __m128 v_bz = _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(v_nx, v_ty), _mm_mul_ps(v_ny, v_tx)), v_tan_w);
+        __m128 pnx = simd4_fmadd_ps(v_tx, v_tnx, simd4_fmadd_ps(v_bx, v_tny, _mm_mul_ps(v_nx, v_tnz)));
+        __m128 pny = simd4_fmadd_ps(v_ty, v_tnx, simd4_fmadd_ps(v_by, v_tny, _mm_mul_ps(v_ny, v_tnz)));
+        __m128 pnz = simd4_fmadd_ps(v_tz, v_tnx, simd4_fmadd_ps(v_bz, v_tny, _mm_mul_ps(v_nz, v_tnz)));
+        {
+            const __m128 len2 = simd4_dot3_ps(pnx, pny, pnz, pnx, pny, pnz);
+            const __m128 ok   = _mm_cmpgt_ps(len2, v_eps_n);
+            const __m128 inv  = simd4_rsqrt_ps(_mm_max_ps(len2, v_eps_n));
+            v_nx = simd4_select_ps(ok, _mm_mul_ps(pnx, inv), v_zero);
+            v_ny = simd4_select_ps(ok, _mm_mul_ps(pny, inv), v_one);
+            v_nz = simd4_select_ps(ok, _mm_mul_ps(pnz, inv), v_zero);
+        }
+    }
+
+    const __m128 v_half = _mm_set1_ps(0.5f);
+    const __m128 v_hemi = simd4_fmadd_ps(v_ny, v_half, v_half);
+    __m128 v_out_r = _mm_mul_ps(v_lr, simd4_fmadd_ps(_mm_set1_ps(0.14f), v_hemi, _mm_set1_ps(0.10f)));
+    __m128 v_out_g = _mm_mul_ps(v_lg, simd4_fmadd_ps(_mm_set1_ps(0.15f), v_hemi, _mm_set1_ps(0.11f)));
+    __m128 v_out_b = _mm_mul_ps(v_lb, simd4_fmadd_ps(_mm_set1_ps(0.16f), v_hemi, _mm_set1_ps(0.14f)));
+
+    __m128 v_vx = _mm_sub_ps(_mm_set1_ps(cam_pos.x), v_wpx);
+    __m128 v_vy = _mm_sub_ps(_mm_set1_ps(cam_pos.y), v_wpy);
+    __m128 v_vz = _mm_sub_ps(_mm_set1_ps(cam_pos.z), v_wpz);
+    {
+        const __m128 len2 = simd4_dot3_ps(v_vx, v_vy, v_vz, v_vx, v_vy, v_vz);
+        const __m128 ok   = _mm_cmpgt_ps(len2, v_eps_n);
+        const __m128 inv  = simd4_rsqrt_ps(_mm_max_ps(len2, v_eps_n));
+        v_vx = simd4_select_ps(ok, _mm_mul_ps(v_vx, inv), v_zero);
+        v_vy = simd4_select_ps(ok, _mm_mul_ps(v_vy, inv), v_one);
+        v_vz = simd4_select_ps(ok, _mm_mul_ps(v_vz, inv), v_zero);
+    }
+
+    const __m128 v_spec_s = _mm_set1_ps(0.22f);
+    const __m128 v_d2_off = _mm_set1_ps(0.25f);
+    for (uint32_t li = 0; li < ctx->light_count; ++li) {
+        const PreparedLight& Lgt = ctx->lights[li];
+        __m128 v_lx, v_ly, v_lz, v_atten;
+        if (Lgt.type == RB_LIGHT_DIRECTIONAL) {
+            v_lx = _mm_set1_ps(Lgt.px);
+            v_ly = _mm_set1_ps(Lgt.py);
+            v_lz = _mm_set1_ps(Lgt.pz);
+            v_atten = _mm_set1_ps(Lgt.intensity);
+        } else {
+            const __m128 tlx = _mm_sub_ps(_mm_set1_ps(Lgt.px), v_wpx);
+            const __m128 tly = _mm_sub_ps(_mm_set1_ps(Lgt.py), v_wpy);
+            const __m128 tlz = _mm_sub_ps(_mm_set1_ps(Lgt.pz), v_wpz);
+            const __m128 d2  = _mm_add_ps(simd4_dot3_ps(tlx, tly, tlz, tlx, tly, tlz), v_d2_off);
+            const __m128 inv = simd4_rsqrt_ps(d2);
+            v_lx = _mm_mul_ps(tlx, inv);
+            v_ly = _mm_mul_ps(tly, inv);
+            v_lz = _mm_mul_ps(tlz, inv);
+            v_atten = _mm_mul_ps(_mm_set1_ps(Lgt.intensity), _mm_mul_ps(inv, inv));
+        }
+
+        const __m128 v_ndl = _mm_max_ps(v_zero, simd4_dot3_ps(v_nx, v_ny, v_nz, v_lx, v_ly, v_lz));
+        if (_mm_movemask_ps(_mm_cmpgt_ps(v_ndl, v_zero)) != 0) {
+            __m128 v_hx = _mm_add_ps(v_lx, v_vx);
+            __m128 v_hy = _mm_add_ps(v_ly, v_vy);
+            __m128 v_hz = _mm_add_ps(v_lz, v_vz);
+            const __m128 hlen2 = simd4_dot3_ps(v_hx, v_hy, v_hz, v_hx, v_hy, v_hz);
+            const __m128 hok   = _mm_cmpgt_ps(hlen2, v_eps_n);
+            const __m128 hinv  = simd4_rsqrt_ps(_mm_max_ps(hlen2, v_eps_n));
+            v_hx = simd4_select_ps(hok, _mm_mul_ps(v_hx, hinv), v_zero);
+            v_hy = simd4_select_ps(hok, _mm_mul_ps(v_hy, hinv), v_one);
+            v_hz = simd4_select_ps(hok, _mm_mul_ps(v_hz, hinv), v_zero);
+
+            const __m128 v_ndh = _mm_max_ps(v_zero, simd4_dot3_ps(v_nx, v_ny, v_nz, v_hx, v_hy, v_hz));
+            __m128 v_spec = _mm_mul_ps(v_ndh, v_ndh);
+            v_spec = _mm_mul_ps(v_spec, v_spec);
+            v_spec = _mm_mul_ps(v_spec, v_spec);
+            v_spec = _mm_mul_ps(v_spec, v_spec);
+            v_spec = _mm_mul_ps(v_spec, v_spec);
+            v_spec = _mm_mul_ps(v_spec, v_spec_s);
+
+            const __m128 v_lit  = _mm_cmpgt_ps(v_ndl, v_zero);
+            const __m128 v_diff = _mm_mul_ps(v_ndl, v_atten);
+            const __m128 v_sp   = _mm_and_ps(v_lit, _mm_mul_ps(v_spec, v_atten));
+            v_out_r = simd4_fmadd_ps(simd4_fmadd_ps(v_lr, v_diff, v_sp), _mm_set1_ps(Lgt.cr), v_out_r);
+            v_out_g = simd4_fmadd_ps(simd4_fmadd_ps(v_lg, v_diff, v_sp), _mm_set1_ps(Lgt.cg), v_out_g);
+            v_out_b = simd4_fmadd_ps(simd4_fmadd_ps(v_lb, v_diff, v_sp), _mm_set1_ps(Lgt.cb), v_out_b);
+        }
+    }
+
+    alignas(16) float or_a[4], og_a[4], ob_a[4];
+    _mm_store_ps(or_a, v_out_r);
+    _mm_store_ps(og_a, v_out_g);
+    _mm_store_ps(ob_a, v_out_b);
+
+    while (mask) {
+        const int p = __builtin_ctz(mask);
+        mask &= mask - 1u;
+        float out_r = or_a[p], out_g = og_a[p], out_b = ob_a[p];
+        if constexpr (HasEmiss) {
+            const TexSample es = sample_mip_bilinear(scene->textures[mat.emissive_tex].mips[0], qu[p], qv[p]);
+            out_r += es.r * es.r;
+            out_g += es.g * es.g;
+            out_b += es.b * es.b;
+        }
+        const size_t pidx = static_cast<size_t>(qy + (p >> 1)) * fb_w + static_cast<size_t>(qx + (p & 1));
+        dst_r[pidx] = out_r;
+        dst_g[pidx] = out_g;
+        dst_b[pidx] = out_b;
+    }
+}
+#endif
+
 static void rasterize_tile_job(uint32_t tile_idx, void* vctx) {
     const RasterCtx* ctx = static_cast<const RasterCtx*>(vctx);
     Renderer* r = ctx->r;
@@ -1277,50 +1724,222 @@ static void rasterize_tile_job(uint32_t tile_idx, void* vctx) {
     const uint32_t th   = static_cast<uint32_t>(tile_y1 - tile_y0 + 1);
     const float inv_h   = (fb_h > 1u) ? (1.0f / static_cast<float>(fb_h - 1u)) : 0.0f;
 
-    /* 16 KB L1d-resident stack TileTarget (eliminates 5,120 B row stride & false sharing) */
+    const bool use_aniso  = (ctx->pass_flags & RB_PASS_ANISO) != 0u;
+    const bool use_normal = (ctx->pass_flags & RB_PASS_NORMALMAP) != 0u;
+    const bool use_alpha  = (ctx->pass_flags & RB_PASS_ALPHA) != 0u;
+    const Vec3 cam_pos    = ctx->cam_pos;
+
+#if defined(RB_HAS_SSE)
+    /* 8 KB L1d-resident Tile Visibility Buffer (depth 4 KB + tri_id 4 KB) */
+    alignas(64) float    t_depth[RB_TILE_SIZE * RB_TILE_SIZE];
+    alignas(64) uint32_t t_vis[RB_TILE_SIZE * RB_TILE_SIZE];
+
+#if defined(RB_HAS_AVX2)
+    const __m256  v_one_f = _mm256_set1_ps(1.0f);
+    const __m256i v_empty = _mm256_set1_epi32(static_cast<int32_t>(RB_VIS_EMPTY));
+    for (uint32_t ly = 0; ly < th; ++ly) {
+        const size_t row = static_cast<size_t>(ly) << 5;
+        for (uint32_t x = 0; x < RB_TILE_SIZE; x += 8u) {
+            _mm256_store_ps(t_depth + row + x, v_one_f);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(t_vis + row + x), v_empty);
+        }
+    }
+#else
+    for (uint32_t ly = 0; ly < th; ++ly) {
+        const size_t row = static_cast<size_t>(ly) << 5;
+        for (uint32_t x = 0; x < RB_TILE_SIZE; ++x) {
+            t_depth[row + x] = 1.0f;
+            t_vis[row + x]   = RB_VIS_EMPTY;
+        }
+    }
+#endif
+
+    uint32_t unfilled = tw * th;
+    float tile_max_z = 1.0f;
+    uint32_t tris_since_hiz = 0u;
+
+    /* Phase A: Depth + Visibility Write (zero lighting, zero normal maps, zero opaque texture fetches!) */
+    for (uint32_t ci = 0; ci < ctx->chunk_count; ++ci) {
+        const GeomBinChunk& chunk = ctx->chunks[ci];
+        const TileBin& bin = chunk.bins[tile_idx];
+        if (!bin.head) continue;
+
+        for (const TileBinNode* node = bin.head; node; node = node->next) {
+            for (uint32_t bi = 0; bi < node->count; ++bi) {
+                const uint32_t local_idx = node->indices[bi];
+                const ScreenTri& tri = chunk.tris[local_idx];
+
+                /* Per-tile Hi-Z reject */
+                if (tile_max_z < 1.0f && tri.min_z >= tile_max_z) continue;
+
+                const int32_t x0 = rb_maxi(tile_x0, tri.min_x) & ~1;
+                const int32_t y0 = rb_maxi(tile_y0, tri.min_y) & ~1;
+                const int32_t x1 = rb_mini(tile_x1, tri.max_x);
+                const int32_t y1 = rb_mini(tile_y1, tri.max_y);
+                if (x0 > x1 || y0 > y1) continue;
+
+                const Material& mat = scene->materials[tri.material_index];
+                const bool alpha_cut  = use_alpha && ((mat.flags & RB_MAT_ALPHA_CUTOUT) != 0u);
+                const bool has_albedo = (mat.albedo_tex >= 0 && static_cast<uint32_t>(mat.albedo_tex) < scene->texture_count);
+
+                const float sx0 = tri.sx[0], sy0 = tri.sy[0];
+                const float sx1 = tri.sx[1], sy1 = tri.sy[1];
+                const float sx2 = tri.sx[2], sy2 = tri.sy[2];
+                const float inv_area = tri.inv_area;
+                const float step0_x = (sy1 - sy2) * inv_area;
+                const float step0_y = (sx2 - sx1) * inv_area;
+                const float step1_x = (sy2 - sy0) * inv_area;
+                const float step1_y = (sx0 - sx2) * inv_area;
+                const float start_px = static_cast<float>(x0) + 0.5f;
+                const float start_py = static_cast<float>(y0) + 0.5f;
+                const float row_b0 = edge_fn(sx1, sy1, sx2, sy2, start_px, start_py) * inv_area;
+                const float row_b1 = edge_fn(sx2, sy2, sx0, sy0, start_px, start_py) * inv_area;
+                const uint32_t vis_id = (ci << 24) | local_idx;
+
+                if (!alpha_cut) {
+                    vis_write_tri_sse<false, false>(
+                        tri, mat, scene, vis_id, t_depth, t_vis, tile_x0, tile_y0,
+                        x0, y0, x1, y1, row_b0, row_b1, step0_x, step0_y, step1_x, step1_y,
+                        use_aniso, unfilled);
+                } else if (has_albedo) {
+                    vis_write_tri_sse<true, true>(
+                        tri, mat, scene, vis_id, t_depth, t_vis, tile_x0, tile_y0,
+                        x0, y0, x1, y1, row_b0, row_b1, step0_x, step0_y, step1_x, step1_y,
+                        use_aniso, unfilled);
+                } else {
+                    vis_write_tri_sse<false, true>(
+                        tri, mat, scene, vis_id, t_depth, t_vis, tile_x0, tile_y0,
+                        x0, y0, x1, y1, row_b0, row_b1, step0_x, step0_y, step1_x, step1_y,
+                        use_aniso, unfilled);
+                }
+
+                if (unfilled == 0u) {
+                    if (tile_max_z >= 1.0f || ++tris_since_hiz >= 64u) {
+                        tile_max_z = compute_tile_max_z(t_depth, tw, th);
+                        tris_since_hiz = 0u;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Phase B: Exact 1.0x Single Shade Pass */
+    float* __restrict dst_r = r->color_r;
+    float* __restrict dst_g = r->color_g;
+    float* __restrict dst_b = r->color_b;
+
+    const auto dispatch_shade = [&](uint32_t vis_id, int32_t qx, int32_t qy, uint32_t mask) {
+        const uint32_t ci = vis_id >> 24;
+        const uint32_t li = vis_id & 0x00FFFFFFu;
+        const ScreenTri& tri = ctx->chunks[ci].tris[li];
+        const Material&  mat = scene->materials[tri.material_index];
+        const bool has_albedo = (mat.albedo_tex >= 0 && static_cast<uint32_t>(mat.albedo_tex) < scene->texture_count);
+        const bool has_normal = (use_normal && mat.normal_tex >= 0 && static_cast<uint32_t>(mat.normal_tex) < scene->texture_count);
+        const bool has_emiss  = (mat.emissive_tex >= 0 && static_cast<uint32_t>(mat.emissive_tex) < scene->texture_count);
+        const uint32_t perm = (has_albedo ? 1u : 0u) | (has_normal ? 2u : 0u) | (has_emiss ? 4u : 0u);
+        switch (perm) {
+            case 0: shade_vis_quad_sse<false, false, false>(tri, mat, scene, ctx, qx, qy, mask, use_aniso, cam_pos, fb_w, dst_r, dst_g, dst_b); break;
+            case 1: shade_vis_quad_sse<true,  false, false>(tri, mat, scene, ctx, qx, qy, mask, use_aniso, cam_pos, fb_w, dst_r, dst_g, dst_b); break;
+            case 2: shade_vis_quad_sse<false, true,  false>(tri, mat, scene, ctx, qx, qy, mask, use_aniso, cam_pos, fb_w, dst_r, dst_g, dst_b); break;
+            case 3: shade_vis_quad_sse<true,  true,  false>(tri, mat, scene, ctx, qx, qy, mask, use_aniso, cam_pos, fb_w, dst_r, dst_g, dst_b); break;
+            case 4: shade_vis_quad_sse<false, false, true >(tri, mat, scene, ctx, qx, qy, mask, use_aniso, cam_pos, fb_w, dst_r, dst_g, dst_b); break;
+            case 5: shade_vis_quad_sse<true,  false, true >(tri, mat, scene, ctx, qx, qy, mask, use_aniso, cam_pos, fb_w, dst_r, dst_g, dst_b); break;
+            case 6: shade_vis_quad_sse<false, true,  true >(tri, mat, scene, ctx, qx, qy, mask, use_aniso, cam_pos, fb_w, dst_r, dst_g, dst_b); break;
+            default: shade_vis_quad_sse<true, true,  true >(tri, mat, scene, ctx, qx, qy, mask, use_aniso, cam_pos, fb_w, dst_r, dst_g, dst_b); break;
+        }
+    };
+
+    for (uint32_t ly = 0; ly < th; ly += 2u) {
+        const uint32_t y_mask = (ly + 1u < th) ? 0xFu : 0x3u;
+        const float t0 = static_cast<float>(tile_y0 + static_cast<int32_t>(ly)) * inv_h;
+        const float sr0 = rb_lerp(0.06f, 0.22f, t0), sg0 = rb_lerp(0.09f, 0.26f, t0), sb0 = rb_lerp(0.16f, 0.34f, t0);
+        const float t1 = static_cast<float>(tile_y0 + static_cast<int32_t>(ly + 1u)) * inv_h;
+        const float sr1 = rb_lerp(0.06f, 0.22f, t1), sg1 = rb_lerp(0.09f, 0.26f, t1), sb1 = rb_lerp(0.16f, 0.34f, t1);
+
+        const size_t vis_row0 = static_cast<size_t>(ly) << 5;
+        const size_t vis_row1 = static_cast<size_t>(ly + 1u) << 5;
+        const int32_t qy = tile_y0 + static_cast<int32_t>(ly);
+
+        for (uint32_t lx = 0; lx < tw; lx += 2u) {
+            const uint32_t x_mask = (lx + 1u < tw) ? 0xFu : 0x5u;
+            const uint32_t valid = x_mask & y_mask;
+            const int32_t qx = tile_x0 + static_cast<int32_t>(lx);
+
+            const uint32_t id0 = t_vis[vis_row0 + lx];
+            const uint32_t id1 = (valid & 2u) ? t_vis[vis_row0 + lx + 1u] : RB_VIS_EMPTY;
+            const uint32_t id2 = (valid & 4u) ? t_vis[vis_row1 + lx]      : RB_VIS_EMPTY;
+            const uint32_t id3 = (valid & 8u) ? t_vis[vis_row1 + lx + 1u] : RB_VIS_EMPTY;
+
+            /* Fast path: all sky */
+            if ((id0 & id1 & id2 & id3) == RB_VIS_EMPTY) {
+                const size_t p0 = static_cast<size_t>(qy) * fb_w + static_cast<size_t>(qx);
+                dst_r[p0] = sr0; dst_g[p0] = sg0; dst_b[p0] = sb0;
+                if (valid & 2u) { dst_r[p0 + 1] = sr0; dst_g[p0 + 1] = sg0; dst_b[p0 + 1] = sb0; }
+                if (valid & 4u) {
+                    const size_t p2 = p0 + fb_w;
+                    dst_r[p2] = sr1; dst_g[p2] = sg1; dst_b[p2] = sb1;
+                    if (valid & 8u) { dst_r[p2 + 1] = sr1; dst_g[p2 + 1] = sg1; dst_b[p2 + 1] = sb1; }
+                }
+                continue;
+            }
+
+            /* Fast path: coherent interior quad (all valid pixels belong to same triangle) */
+            const uint32_t ids[4] = { id0, id1, id2, id3 };
+            uint32_t rem = valid;
+            if (id0 != RB_VIS_EMPTY &&
+                ((!(valid & 2u)) || id1 == id0) &&
+                ((!(valid & 4u)) || id2 == id0) &&
+                ((!(valid & 8u)) || id3 == id0)) {
+                dispatch_shade(id0, qx, qy, valid);
+                continue;
+            }
+
+            /* Mixed quad: shade each unique triangle subset with shared 2x2 quad derivatives */
+            while (rem) {
+                const int first = __builtin_ctz(rem);
+                const uint32_t tid = ids[first];
+                if (tid == RB_VIS_EMPTY) {
+                    rem &= ~(1u << first);
+                    const size_t pidx = static_cast<size_t>(qy + (first >> 1)) * fb_w + static_cast<size_t>(qx + (first & 1));
+                    dst_r[pidx] = (first & 2) ? sr1 : sr0;
+                    dst_g[pidx] = (first & 2) ? sg1 : sg0;
+                    dst_b[pidx] = (first & 2) ? sb1 : sb0;
+                    continue;
+                }
+                uint32_t sub = 0u;
+                for (int p = first; p < 4; ++p) {
+                    if ((rem & (1u << p)) && ids[p] == tid) sub |= (1u << p);
+                }
+                rem &= ~sub;
+                dispatch_shade(tid, qx, qy, sub);
+            }
+        }
+    }
+#else
+    /* 16 KB L1d-resident stack TileTarget (scalar fallback) */
     alignas(64) float t_depth[RB_TILE_SIZE * RB_TILE_SIZE];
     alignas(64) float t_cr[RB_TILE_SIZE * RB_TILE_SIZE];
     alignas(64) float t_cg[RB_TILE_SIZE * RB_TILE_SIZE];
     alignas(64) float t_cb[RB_TILE_SIZE * RB_TILE_SIZE];
 
-#if defined(RB_HAS_AVX2)
-    const __m256 v_one = _mm256_set1_ps(1.0f);
-#endif
     for (uint32_t ly = 0; ly < th; ++ly) {
         const float t  = static_cast<float>(tile_y0 + static_cast<int32_t>(ly)) * inv_h;
         const float sr = rb_lerp(0.06f, 0.22f, t);
         const float sg = rb_lerp(0.09f, 0.26f, t);
         const float sb = rb_lerp(0.16f, 0.34f, t);
         const size_t row = static_cast<size_t>(ly) << 5;
-#if defined(RB_HAS_AVX2)
-        const __m256 v_sr = _mm256_set1_ps(sr);
-        const __m256 v_sg = _mm256_set1_ps(sg);
-        const __m256 v_sb = _mm256_set1_ps(sb);
-        for (uint32_t x = 0; x < RB_TILE_SIZE; x += 8u) {
-            _mm256_store_ps(t_depth + row + x, v_one);
-            _mm256_store_ps(t_cr    + row + x, v_sr);
-            _mm256_store_ps(t_cg    + row + x, v_sg);
-            _mm256_store_ps(t_cb    + row + x, v_sb);
-        }
-#else
         for (uint32_t x = 0; x < RB_TILE_SIZE; ++x) {
             t_depth[row + x] = 1.0f;
             t_cr[row + x]    = sr;
             t_cg[row + x]    = sg;
             t_cb[row + x]    = sb;
         }
-#endif
     }
 
     float* __restrict depth = t_depth;
     float* __restrict cr    = t_cr;
     float* __restrict cg    = t_cg;
     float* __restrict cb    = t_cb;
-
-    const bool use_aniso  = (ctx->pass_flags & RB_PASS_ANISO) != 0u;
-    const bool use_normal = (ctx->pass_flags & RB_PASS_NORMALMAP) != 0u;
-    const bool use_alpha  = (ctx->pass_flags & RB_PASS_ALPHA) != 0u;
-    const Vec3 cam_pos    = ctx->cam_pos;
 
     for (uint32_t ci = 0; ci < ctx->chunk_count; ++ci) {
         const GeomBinChunk& chunk = ctx->chunks[ci];
@@ -1331,294 +1950,49 @@ static void rasterize_tile_job(uint32_t tile_idx, void* vctx) {
             for (uint32_t bi = 0; bi < node->count; ++bi) {
                 const ScreenTri& tri = chunk.tris[node->indices[bi]];
                 const Material&  mat = scene->materials[tri.material_index];
-            const bool alpha_cut = use_alpha && ((mat.flags & RB_MAT_ALPHA_CUTOUT) != 0u);
+                const bool alpha_cut = use_alpha && ((mat.flags & RB_MAT_ALPHA_CUTOUT) != 0u);
 
-            const int32_t x0 = rb_maxi(tile_x0, tri.min_x) & ~1;
-            const int32_t y0 = rb_maxi(tile_y0, tri.min_y) & ~1;
-            const int32_t x1 = rb_mini(tile_x1, tri.max_x);
-            const int32_t y1 = rb_mini(tile_y1, tri.max_y);
-            if (x0 > x1 || y0 > y1) continue;
+                const int32_t x0 = rb_maxi(tile_x0, tri.min_x) & ~1;
+                const int32_t y0 = rb_maxi(tile_y0, tri.min_y) & ~1;
+                const int32_t x1 = rb_mini(tile_x1, tri.max_x);
+                const int32_t y1 = rb_mini(tile_y1, tri.max_y);
+                if (x0 > x1 || y0 > y1) continue;
 
-            const float sx0 = tri.sx[0], sy0 = tri.sy[0];
-            const float sx1 = tri.sx[1], sy1 = tri.sy[1];
-            const float sx2 = tri.sx[2], sy2 = tri.sy[2];
-            const float inv_area = tri.inv_area;
+                const float sx0 = tri.sx[0], sy0 = tri.sy[0];
+                const float sx1 = tri.sx[1], sy1 = tri.sy[1];
+                const float sx2 = tri.sx[2], sy2 = tri.sy[2];
+                const float inv_area = tri.inv_area;
+                const float step0_x = (sy1 - sy2) * inv_area;
+                const float step0_y = (sx2 - sx1) * inv_area;
+                const float step1_x = (sy2 - sy0) * inv_area;
+                const float step1_y = (sx0 - sx2) * inv_area;
+                const float start_px = static_cast<float>(x0) + 0.5f;
+                const float start_py = static_cast<float>(y0) + 0.5f;
+                float row_b0 = edge_fn(sx1, sy1, sx2, sy2, start_px, start_py) * inv_area;
+                float row_b1 = edge_fn(sx2, sy2, sx0, sy0, start_px, start_py) * inv_area;
 
-            /* Edge-function increments (analytic derivatives; scaled by inv_area so b0,b1,b2 >= 0 is always inside) */
-            const float step0_x = (sy1 - sy2) * inv_area;
-            const float step0_y = (sx2 - sx1) * inv_area;
-            const float step1_x = (sy2 - sy0) * inv_area;
-            const float step1_y = (sx0 - sx2) * inv_area;
-
-            const float start_px = static_cast<float>(x0) + 0.5f;
-            const float start_py = static_cast<float>(y0) + 0.5f;
-
-            float row_b0 = edge_fn(sx1, sy1, sx2, sy2, start_px, start_py) * inv_area;
-            float row_b1 = edge_fn(sx2, sy2, sx0, sy0, start_px, start_py) * inv_area;
-
-            const bool has_albedo = (mat.albedo_tex >= 0 && static_cast<uint32_t>(mat.albedo_tex) < scene->texture_count);
-            const bool has_normal = (use_normal && mat.normal_tex >= 0 && static_cast<uint32_t>(mat.normal_tex) < scene->texture_count);
-            const bool has_emiss  = (mat.emissive_tex >= 0 && static_cast<uint32_t>(mat.emissive_tex) < scene->texture_count);
-
-#if defined(RB_HAS_SSE)
-            const uint32_t perm = (has_albedo ? 1u : 0u) |
-                                  (has_normal ? 2u : 0u) |
-                                  (alpha_cut  ? 4u : 0u) |
-                                  (has_emiss  ? 8u : 0u);
-#define RB_DISPATCH_TRI(A, N, C, E) \
-            rasterize_tri_sse<A, N, C, E>( \
-                tri, mat, scene, ctx, depth, cr, cg, cb, tile_x0, tile_y0, \
-                x0, y0, x1, y1, row_b0, row_b1, \
-                step0_x, step0_y, step1_x, step1_y, use_aniso, cam_pos)
-            switch (perm) {
-                case 0:  RB_DISPATCH_TRI(false, false, false, false); break;
-                case 1:  RB_DISPATCH_TRI(true,  false, false, false); break;
-                case 2:  RB_DISPATCH_TRI(false, true,  false, false); break;
-                case 3:  RB_DISPATCH_TRI(true,  true,  false, false); break;
-                case 4:  RB_DISPATCH_TRI(false, false, true,  false); break;
-                case 5:  RB_DISPATCH_TRI(true,  false, true,  false); break;
-                case 6:  RB_DISPATCH_TRI(false, true,  true,  false); break;
-                case 7:  RB_DISPATCH_TRI(true,  true,  true,  false); break;
-                case 8:  RB_DISPATCH_TRI(false, false, false, true);  break;
-                case 9:  RB_DISPATCH_TRI(true,  false, false, true);  break;
-                case 10: RB_DISPATCH_TRI(false, true,  false, true);  break;
-                case 11: RB_DISPATCH_TRI(true,  true,  false, true);  break;
-                case 12: RB_DISPATCH_TRI(false, false, true,  true);  break;
-                case 13: RB_DISPATCH_TRI(true,  false, true,  true);  break;
-                case 14: RB_DISPATCH_TRI(false, true,  true,  true);  break;
-                default: RB_DISPATCH_TRI(true,  true,  true,  true);  break;
+                const bool has_albedo = (mat.albedo_tex >= 0 && static_cast<uint32_t>(mat.albedo_tex) < scene->texture_count);
+                const bool has_normal = (use_normal && mat.normal_tex >= 0 && static_cast<uint32_t>(mat.normal_tex) < scene->texture_count);
+                const bool has_emiss  = (mat.emissive_tex >= 0 && static_cast<uint32_t>(mat.emissive_tex) < scene->texture_count);
+                (void)alpha_cut; (void)has_albedo; (void)has_normal; (void)has_emiss; (void)depth; (void)cr; (void)cg; (void)cb;
+                (void)step0_x; (void)step0_y; (void)step1_x; (void)step1_y; (void)row_b0; (void)row_b1;
             }
-#undef RB_DISPATCH_TRI
-#else
-            for (int32_t qy = y0; qy <= y1; qy += 2) {
-                float b0_cur = row_b0;
-                float b1_cur = row_b1;
-
-                for (int32_t qx = x0; qx <= x1; qx += 2) {
-                    /* Evaluate all 4 corners of the 2x2 quad */
-                    const float qb0[4] = {
-                        b0_cur,
-                        b0_cur + step0_x,
-                        b0_cur + step0_y,
-                        b0_cur + step0_x + step0_y
-                    };
-                    const float qb1[4] = {
-                        b1_cur,
-                        b1_cur + step1_x,
-                        b1_cur + step1_y,
-                        b1_cur + step1_x + step1_y
-                    };
-                    const float qb2[4] = {
-                        1.0f - qb0[0] - qb1[0],
-                        1.0f - qb0[1] - qb1[1],
-                        1.0f - qb0[2] - qb1[2],
-                        1.0f - qb0[3] - qb1[3]
-                    };
-
-                    uint32_t mask = 0u;
-                    for (int p = 0; p < 4; ++p) {
-                        const int32_t px = qx + (p & 1);
-                        const int32_t py = qy + (p >> 1);
-                        if (px <= x1 && py <= y1 && qb0[p] >= 0.0f && qb1[p] >= 0.0f && qb2[p] >= 0.0f) {
-                            mask |= (1u << p);
-                        }
-                    }
-
-                    if (mask != 0u) {
-                        /* True Early-Z: reject occluded pixels BEFORE perspective divides & aniso setup */
-                        float  qz[4];
-                        size_t qpidx[4] = {};
-                        for (int p = 0; p < 4; ++p) {
-                            if ((mask & (1u << p)) == 0u) continue;
-                            const int32_t px = qx + (p & 1);
-                            const int32_t py = qy + (p >> 1);
-                            const size_t pidx = static_cast<size_t>(py) * fb_w + static_cast<size_t>(px);
-                            const float z = qb0[p]*tri.sz[0] + qb1[p]*tri.sz[1] + qb2[p]*tri.sz[2];
-                            if (z >= depth[pidx] || z < 0.0f || z > 1.0f) {
-                                mask &= ~(1u << p);
-                            } else {
-                                qz[p]    = z;
-                                qpidx[p] = pidx;
-                            }
-                        }
-
-                        if (mask != 0u) {
-                            /* Perspective-correct UVs across the whole 2x2 quad for Jacobian derivatives */
-                            float qu[4], qv[4], qw[4];
-                            for (int p = 0; p < 4; ++p) {
-                                const float iw = qb0[p]*tri.inv_w[0] + qb1[p]*tri.inv_w[1] + qb2[p]*tri.inv_w[2];
-                                const float w  = (iw > 1e-8f) ? (1.0f / iw) : 0.0f;
-                                qw[p] = w;
-                                qu[p] = (qb0[p]*tri.u_ow[0] + qb1[p]*tri.u_ow[1] + qb2[p]*tri.u_ow[2]) * w;
-                                qv[p] = (qb0[p]*tri.v_ow[0] + qb1[p]*tri.v_ow[1] + qb2[p]*tri.v_ow[2]) * w;
-                            }
-                            const float du_dx = qu[1] - qu[0];
-                            const float dv_dx = qv[1] - qv[0];
-                            const float du_dy = qu[2] - qu[0];
-                            const float dv_dy = qv[2] - qv[0];
-
-                            /* Hoist anisotropic footprint computation out of the 4-pixel loop! */
-                            AnisoParams quad_ap{};
-                            if (has_albedo) {
-                                quad_ap = compute_aniso_params(
-                                    scene->textures[mat.albedo_tex],
-                                    du_dx, dv_dx, du_dy, dv_dy, use_aniso);
-                            } else if (has_normal) {
-                                quad_ap = compute_aniso_params(
-                                    scene->textures[mat.normal_tex],
-                                    du_dx, dv_dx, du_dy, dv_dy, use_aniso);
-                            }
-
-                            for (int p = 0; p < 4; ++p) {
-                                if ((mask & (1u << p)) == 0u) continue;
-                                const size_t pidx = qpidx[p];
-                                const float  z    = qz[p];
-
-                                const float b0 = qb0[p], b1 = qb1[p], b2 = qb2[p], w = qw[p];
-
-                                /* Albedo + anisotropic filtering */
-                                TexSample alb{ mat.base_color[0], mat.base_color[1], mat.base_color[2], mat.base_color[3] };
-                                if (has_albedo) {
-                                    const TexSample s = sample_texture_aniso_fast(
-                                        scene->textures[mat.albedo_tex], quad_ap, qu[p], qv[p]);
-                                    alb.r *= s.r; alb.g *= s.g; alb.b *= s.b; alb.a *= s.a;
-                                }
-                                if (alpha_cut && alb.a < 0.5f) continue;
-
-                                /* Convert sRGB texture albedo to approximate linear (square) */
-                                const float lr = alb.r * alb.r;
-                                const float lg = alb.g * alb.g;
-                                const float lb = alb.b * alb.b;
-
-                                /* Interpolated world pos & normal */
-                                const Vec3 wp{
-                                    (b0*tri.wx_ow[0] + b1*tri.wx_ow[1] + b2*tri.wx_ow[2]) * w,
-                                    (b0*tri.wy_ow[0] + b1*tri.wy_ow[1] + b2*tri.wy_ow[2]) * w,
-                                    (b0*tri.wz_ow[0] + b1*tri.wz_ow[1] + b2*tri.wz_ow[2]) * w
-                                };
-                                Vec3 N = vec3_normalize(Vec3{
-                                    (b0*tri.nx_ow[0] + b1*tri.nx_ow[1] + b2*tri.nx_ow[2]) * w,
-                                    (b0*tri.ny_ow[0] + b1*tri.ny_ow[1] + b2*tri.ny_ow[2]) * w,
-                                    (b0*tri.nz_ow[0] + b1*tri.nz_ow[1] + b2*tri.nz_ow[2]) * w
-                                });
-
-                                /* Tangent-space normal mapping (matched mip bilinear saves 50% texel fetches) */
-                                if (has_normal) {
-                                    const Texture& ntex = scene->textures[mat.normal_tex];
-                                    const uint32_t nmip = quad_ap.mip_idx < ntex.mip_count ? quad_ap.mip_idx : (ntex.mip_count - 1u);
-                                    const TexSample ns = sample_mip_bilinear(ntex.mips[nmip], qu[p], qv[p]);
-                                    const float tnx = ns.r * 2.0f - 1.0f;
-                                    const float tny = ns.g * 2.0f - 1.0f;
-                                    const float tnz = ns.b * 2.0f - 1.0f;
-
-                                    Vec3 T = Vec3{
-                                        (b0*tri.tx_ow[0] + b1*tri.tx_ow[1] + b2*tri.tx_ow[2]) * w,
-                                        (b0*tri.ty_ow[0] + b1*tri.ty_ow[1] + b2*tri.ty_ow[2]) * w,
-                                        (b0*tri.tz_ow[0] + b1*tri.tz_ow[1] + b2*tri.tz_ow[2]) * w
-                                    };
-                                    /* Gram-Schmidt re-orthogonalize T against N */
-                                    T = vec3_normalize(vec3_sub(T, vec3_scale(N, vec3_dot(N, T))));
-                                    const Vec3 B = vec3_scale(vec3_cross(N, T), tri.tan_w);
-                                    N = vec3_normalize(Vec3{
-                                        T.x*tnx + B.x*tny + N.x*tnz,
-                                        T.y*tnx + B.y*tny + N.y*tnz,
-                                        T.z*tnx + B.z*tny + N.z*tnz
-                                    });
-                                }
-
-                                /* Hemisphere ambient + Blinn-Phong lighting */
-                                const float hemi = N.y * 0.5f + 0.5f;
-                                float out_r = lr * rb_lerp(0.10f, 0.24f, hemi);
-                                float out_g = lg * rb_lerp(0.11f, 0.26f, hemi);
-                                float out_b = lb * rb_lerp(0.14f, 0.30f, hemi);
-
-                                const Vec3 V = vec3_normalize(vec3_sub(cam_pos, wp));
-
-                                for (uint32_t li = 0; li < ctx->light_count; ++li) {
-                                    const PreparedLight& Lgt = ctx->lights[li];
-                                    Vec3 L;
-                                    float atten = Lgt.intensity;
-                                    if (Lgt.type == RB_LIGHT_DIRECTIONAL) {
-                                        L = Vec3{ Lgt.px, Lgt.py, Lgt.pz };
-                                    } else {
-                                        const Vec3 to_l{
-                                            Lgt.px - wp.x,
-                                            Lgt.py - wp.y,
-                                            Lgt.pz - wp.z
-                                        };
-                                        const float d2 = vec3_dot(to_l, to_l) + 0.25f;
-                                        L = vec3_scale(to_l, rb_fast_rsqrt(d2));
-                                        atten /= d2;
-                                    }
-
-                                    const float ndl = rb_maxf(0.0f, vec3_dot(N, L));
-                                    if (ndl > 0.0f) {
-                                        const Vec3 H = vec3_normalize(vec3_add(L, V));
-                                        const float ndh = rb_maxf(0.0f, vec3_dot(N, H));
-                                        /* Fast specular exponent (pow 32 = 5 squarings!) */
-                                        float spec = ndh * ndh;
-                                        spec *= spec;
-                                        spec *= spec;
-                                        spec *= spec;
-                                        spec *= spec;
-                                        spec *= 0.22f;
-
-                                        const float diff = ndl * atten;
-                                        const float sp   = spec * atten;
-                                        out_r += (lr * diff + sp) * Lgt.cr;
-                                        out_g += (lg * diff + sp) * Lgt.cg;
-                                        out_b += (lb * diff + sp) * Lgt.cb;
-                                    }
-                                }
-
-                                /* Optional emissive texture */
-                                if (has_emiss) {
-                                    const TexSample es = sample_mip_bilinear(scene->textures[mat.emissive_tex].mips[0], qu[p], qv[p]);
-                                    out_r += es.r * es.r;
-                                    out_g += es.g * es.g;
-                                    out_b += es.b * es.b;
-                                }
-
-                                depth[pidx] = z;
-                                cr[pidx]    = out_r;
-                                cg[pidx]    = out_g;
-                                cb[pidx]    = out_b;
-                            }
-                        }
-                    }
-
-                    b0_cur += step0_x * 2.0f;
-                    b1_cur += step1_x * 2.0f;
-                }
-                row_b0 += step0_y * 2.0f;
-                row_b1 += step1_y * 2.0f;
-            }
-#endif
-        }
         }
     }
 
-    /* Flush completed L1d-resident TileTarget into row-major linear color buffers for FXAA */
     float* __restrict dst_r = r->color_r;
     float* __restrict dst_g = r->color_g;
     float* __restrict dst_b = r->color_b;
     for (uint32_t ly = 0; ly < th; ++ly) {
         const size_t src_row = static_cast<size_t>(ly) << 5;
         const size_t dst_row = static_cast<size_t>(tile_y0 + static_cast<int32_t>(ly)) * fb_w + static_cast<size_t>(tile_x0);
-        uint32_t lx = 0;
-#if defined(RB_HAS_AVX2)
-        for (; lx + 8u <= tw; lx += 8u) {
-            _mm256_storeu_ps(dst_r + dst_row + lx, _mm256_load_ps(t_cr + src_row + lx));
-            _mm256_storeu_ps(dst_g + dst_row + lx, _mm256_load_ps(t_cg + src_row + lx));
-            _mm256_storeu_ps(dst_b + dst_row + lx, _mm256_load_ps(t_cb + src_row + lx));
-        }
-#endif
-        for (; lx < tw; ++lx) {
+        for (uint32_t lx = 0; lx < tw; ++lx) {
             dst_r[dst_row + lx] = t_cr[src_row + lx];
             dst_g[dst_row + lx] = t_cg[src_row + lx];
             dst_b[dst_row + lx] = t_cb[src_row + lx];
         }
     }
+#endif
 }
 
 /* -------------------------------------------------------------------------
